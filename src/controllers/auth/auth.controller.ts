@@ -22,7 +22,7 @@ import {
 } from '../../utils/email.utils';
 
 const OTP_EXPIRY_MINUTES = parseInt(process.env.OTP_EXPIRY_MINUTES || '52560000', 10);
-const OTP_EXPIRY_MS = 100 * 365 * 24 * 60 * 60 * 1000; // 100 years (never expires)
+const OTP_EXPIRY_MS = OTP_EXPIRY_MINUTES * 60 * 1000;
 
 // Register - Step 1: Send OTP to email without creating user
 export const register = async (req: Request, res: Response, next: NextFunction) => {
@@ -465,21 +465,23 @@ export const verifyEmailOTP = async (req: Request, res: Response, next: NextFunc
 // Unified Reset Password Controller (Handles sending OTP & resetting password)
 export const resetPassword = async (req: Request, res: Response, next: NextFunction) => {
   try {
-    const { email, otp, newPassword, confirmPassword, action } = req.body;
+    const { email, newPassword, confirmPassword, action } = req.body;
+    const rawOtp = req.body.otp;
 
-    if (!email) {
+    if (!email || typeof email !== 'string') {
       throw new AppError('Email is required', 400, 'MISSING_EMAIL');
     }
 
     const cleanEmail = email.toLowerCase().trim();
+    const otp = rawOtp ? String(rawOtp).trim() : undefined;
 
     // 1. If OTP or newPassword is not supplied (or action is explicitly set to send OTP), generate & dispatch OTP
     if (!otp || !newPassword || action === 'request_otp' || action === 'send_otp') {
-      const user = await User.findOne({ 
-        $or: [
-          { email: cleanEmail },
-          { email: { $regex: `^${cleanEmail}$`, $options: 'i' } }
-        ]
+      const user = await User.findOne({
+        email: {
+          $regex: '^' + cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$',
+          $options: 'i',
+        },
       });
 
       if (!user) {
@@ -522,11 +524,11 @@ export const resetPassword = async (req: Request, res: Response, next: NextFunct
       throw new AppError(passwordValidation.errors.join(', '), 400, 'WEAK_PASSWORD');
     }
 
-    const user = await User.findOne({ 
-      $or: [
-        { email: cleanEmail },
-        { email: { $regex: `^${cleanEmail}$`, $options: 'i' } }
-      ]
+    const user = await User.findOne({
+      email: {
+        $regex: '^' + cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$',
+        $options: 'i',
+      },
     });
 
     if (!user) {
@@ -538,6 +540,7 @@ export const resetPassword = async (req: Request, res: Response, next: NextFunct
       type: 'password_reset',
       otp,
       isVerified: false,
+      expiresAt: { $gt: new Date() },
     }).sort({ createdAt: -1 });
 
     if (!otpRecord) {
