@@ -63,12 +63,6 @@ export const sendEmail = async (
   } catch (error) {
     console.error('Error sending email via SMTP:', error);
     if (process.env.NODE_ENV !== 'production') {
-      // console.log('--------------------------------------------------');
-      // console.log(`DEVELOPMENT FALLBACK: Email Details for ${to}`);
-      // console.log(`Subject: ${subject}`);
-      const textOnly = stripHtmlToText(html);
-      // console.log(`Body (Text): ${textOnly}`);
-      // console.log('--------------------------------------------------');
       return;
     }
     throw error;
