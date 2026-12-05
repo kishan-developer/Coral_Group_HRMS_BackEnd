@@ -6,6 +6,12 @@ export interface AuthRequest extends Request {
   userId?: string;
   employeeId?: string;
   role?: 'superadmin' | 'hr_manager' | 'accounts' | 'employee' | 'support' | 'user';
+  user?: {
+    id: string;
+    userId: string;
+    employeeId?: string;
+    role: 'superadmin' | 'hr_manager' | 'accounts' | 'employee' | 'support' | 'user';
+  };
 }
 
 export const authMiddleware = (req: AuthRequest, _res: Response, next: NextFunction): void => {
@@ -37,6 +43,12 @@ export const authMiddleware = (req: AuthRequest, _res: Response, next: NextFunct
     req.userId = decoded.userId;
     req.employeeId = decoded.employeeId;
     req.role = decoded.role;
+    req.user = {
+      id: decoded.userId,
+      userId: decoded.userId,
+      employeeId: decoded.employeeId,
+      role: decoded.role,
+    };
 
     next();
   } catch (error) {

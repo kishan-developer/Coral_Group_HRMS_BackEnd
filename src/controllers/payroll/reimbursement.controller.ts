@@ -3,6 +3,7 @@ import { Reimbursement } from '../../models/reimbursement.model';
 import { User } from '../../models/user.model';
 import { AppError } from '../../middleware/error.middleware';
 import { validationResult } from 'express-validator';
+import { uploadToS3 } from '../../config/s3.config';
 
 export class ReimbursementController {
   getAllReimbursements = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -255,12 +256,27 @@ export class ReimbursementController {
   uploadDocument = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
       const { id } = req.params;
-      const { fileName, fileType, fileUrl } = req.body;
+      let { fileName, fileType, fileUrl } = req.body;
 
       const reimbursement = await Reimbursement.findById(id);
 
       if (!reimbursement) {
         throw new AppError('Reimbursement not found', 404, 'REIMBURSEMENT_NOT_FOUND');
+      }
+
+      if (req.file) {
+        fileUrl = await uploadToS3(
+          req.file.buffer,
+          req.file.originalname,
+          req.file.mimetype,
+          `documents/reimbursements/${id}`
+        );
+        fileName = fileName || req.file.originalname;
+        fileType = fileType || req.file.mimetype;
+      }
+
+      if (!fileName || !fileType || !fileUrl) {
+        throw new AppError('Provide either a file upload or fileName, fileType, and fileUrl', 400, 'MISSING_FILE');
       }
 
       if (!reimbursement.documents) {
@@ -276,7 +292,6 @@ export class ReimbursementController {
         message: 'Document uploaded successfully',
       });
     } catch (error) {
-    return;
       next(error);
     }
   };

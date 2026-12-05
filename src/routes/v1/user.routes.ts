@@ -6,7 +6,7 @@ import {
   createUser,
   updateUser,
   deleteUser,
-  // resetUserPassword,
+  resetEmployeePassword,
   activateUser,
   deactivateUser,
   // assignRole,
@@ -81,6 +81,19 @@ router.post(
   ],
   validate,
   createUser
+);
+
+// PATCH /api/v1/users/:id/reset-password - Update employee login password (superadmin or hr_manager)
+router.patch(
+  '/:id/reset-password',
+  authMiddleware,
+  rbacMiddleware(['employee:write']),
+  [
+    param('id').isString().notEmpty(),
+    body('password').isLength({ min: 8 }).withMessage('Password must be at least 8 characters'),
+  ],
+  validate,
+  resetEmployeePassword
 );
 
 // PATCH /api/users/:id/activate - Activate user (no auth for testing)

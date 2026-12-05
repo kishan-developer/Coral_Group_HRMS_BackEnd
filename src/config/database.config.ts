@@ -1,12 +1,15 @@
 import mongoose from 'mongoose';
 
-const MONGODB_URI = process.env.MONGODB_URI || process.env.MONGODB_URL || 'mongodb://127.0.0.1:27017/hrms';
-
 export const connectDatabase = async (): Promise<boolean> => {
-  try {
+  const mongoUri = process.env.MONGODB_URI || process.env.MONGODB_URL;
 
-    console.log('Connecting to MONGODB_URI:', MONGODB_URI);
-    await mongoose.connect(MONGODB_URI, {
+  try {
+    if (!mongoUri) {
+      throw new Error('MONGODB_URI is not defined in environment variables');
+    }
+
+    console.log('Connecting to MONGODB_URI:', mongoUri);
+    await mongoose.connect(mongoUri, {
       serverSelectionTimeoutMS: 30000, // 30 seconds timeout
       socketTimeoutMS: 45000, // 45 seconds socket timeout
       connectTimeoutMS: 30000, // 30 seconds connection timeout
@@ -19,7 +22,7 @@ export const connectDatabase = async (): Promise<boolean> => {
   } catch (error) {
     console.warn('⚠️ Primary MongoDB connection failed:', (error as Error).message);
     const localUri = 'mongodb://127.0.0.1:27017/hrms';
-    if (MONGODB_URI !== localUri) {
+    if (mongoUri !== localUri) {
       console.log('🔄 Attempting fallback connection to local MongoDB:', localUri);
       try {
         await mongoose.connect(localUri);
@@ -35,7 +38,7 @@ export const connectDatabase = async (): Promise<boolean> => {
     return false;
   }
 };
- 
+
 export const testConnection = async (): Promise<boolean> => {
   try {
     if (mongoose.connection.readyState === 1) {

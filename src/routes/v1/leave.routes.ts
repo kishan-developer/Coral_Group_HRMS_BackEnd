@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
 import { LeaveController } from '../../controllers/leave/leave.controller';
 import { HolidayController } from '../../controllers/leave/holiday.controller';
 import { LeavePolicyController } from '../../controllers/leave/leave-policy.controller';
@@ -40,6 +40,13 @@ router.post('/admin/run-accrual', authMiddleware, leaveBalanceController.runMont
 router.post('/admin/convert-absence', authMiddleware, leaveBalanceController.convertAbsenceToLeave);
 
 router.post('/', authMiddleware, createLeaveValidation, leaveController.createLeave);
+
+// Mobile app: apply leave for the logged-in user (employee is taken from the token)
+const applyAsSelf = (req: Request, _res: Response, next: NextFunction) => {
+  req.body.employeeId = (req as any).userId;
+  next();
+};
+router.post('/apply', authMiddleware, applyAsSelf, createLeaveValidation, leaveController.createLeave);
 
 // Holidays routes (must come before /:id)
 router.get('/holidays', authMiddleware, holidayController.getAllHolidays);

@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { authMiddleware } from '../../middleware/auth.middleware';
+import { s3MulterUpload } from '../../controllers/upload.controller';
 import {
   getAttendanceMachines,
   getAttendanceMachineById,
@@ -52,7 +53,7 @@ router.get('/machines/:machineId/sync-logs', param('machineId').notEmpty(), getS
 // Device management endpoints
 router.get('/devices/stats', getDeviceStats);
 router.get('/devices/configurations', getDeviceConfigurations);
-router.post('/devices/logo', uploadDeviceLogo);
+router.post('/devices/logo', s3MulterUpload.single('file'), uploadDeviceLogo);
 router.post('/devices/configuration', saveDeviceConfiguration);
 
 // Real device connection endpoints

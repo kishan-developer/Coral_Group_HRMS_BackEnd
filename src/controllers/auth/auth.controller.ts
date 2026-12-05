@@ -21,57 +21,82 @@ import {
   sendPasswordResetSuccessEmail,
 } from '../../utils/email.utils';
 
-const OTP_EXPIRY_MINUTES = parseInt(process.env.OTP_EXPIRY_MINUTES || '52560000', 10);
-const OTP_EXPIRY_MS = OTP_EXPIRY_MINUTES * 60 * 1000;
+const getOtpExpiryMs = (): number => {
+  const minutes = parseInt(process.env.OTP_EXPIRY_MINUTES || '15', 10);
+  return (isNaN(minutes) || minutes <= 0 ? 15 : minutes) * 60 * 1000;
+};
+
+const findUserByEmailCaseInsensitive = (email: string) => {
+  const cleanEmail = email.toLowerCase().trim();
+  const escaped = cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return User.findOne({
+    email: {
+      $regex: `^${escaped}$`,
+      $options: 'i',
+    },
+  });
+};
 
 // Register - Step 1: Send OTP to email without creating user
 export const register = async (req: Request, res: Response, next: NextFunction) => {
   try {
-    console.log('Register request body:', req.body);
+    console.log('[BACKEND AUTH] === REGISTER STEP 1 REQUEST ===');
+    console.log('[BACKEND AUTH] Body:', { ...req.body, password: '[REDACTED]', confirmPassword: '[REDACTED]' });
+    
     const { firstName, lastName, email, phone, password, confirmPassword, role } = req.body;
 
-    // Validate required fields
-    if (!firstName || !lastName || !email || !phone || !password) {
-      throw new AppError('All fields are required', 400, 'MISSING_FIELDS');
+    if (!email || !password) {
+      console.log('[BACKEND AUTH] Registration failed: Missing email or password');
+      throw new AppError('Email and password are required', 400, 'MISSING_FIELDS');
     }
+
+    const cleanEmail = email.toLowerCase().trim();
 
     // Validate passwords match
     if (password !== confirmPassword) {
+      console.log('[BACKEND AUTH] Registration failed: Passwords do not match');
       throw new AppError('Passwords do not match', 400, 'PASSWORD_MISMATCH');
     }
 
     // Validate password strength
     const passwordValidation = validatePasswordStrength(password);
     if (!passwordValidation.isValid) {
+      console.log('[BACKEND AUTH] Registration failed: Weak password', passwordValidation.errors);
       throw new AppError(passwordValidation.errors.join(', '), 400, 'WEAK_PASSWORD');
     }
 
     // Check if user already exists
-    const existingUser = await User.findOne({ email });
+    const existingUser = await User.findOne({ email: cleanEmail });
     if (existingUser) {
+      console.log(`[BACKEND AUTH] Registration failed: User with email ${cleanEmail} already exists`);
       throw new AppError('User with this email already exists', 400, 'USER_EXISTS');
     }
 
     // Clear any previous unverified registration OTPs for this email
     await OTP.deleteMany({
       type: 'registration',
-      'metadata.email': email,
+      'metadata.email': cleanEmail,
       isVerified: false,
     });
 
     // Generate OTP for email verification
     const otp = generateOTP();
+    console.log(`[BACKEND AUTH] Generated Registration OTP for ${cleanEmail}: ${otp}`);
+
+    const derivedFirstName = firstName || cleanEmail.split('@')[0] || 'User';
+    const derivedLastName = lastName || '';
+    const derivedPhone = phone || '';
 
     // Store OTP with registration data (temporary)
     await OTP.create({
       type: 'registration',
       otp,
-      expiresAt: new Date(Date.now() + OTP_EXPIRY_MS), // 15 minutes
+      expiresAt: new Date(Date.now() + getOtpExpiryMs()),
       metadata: {
-        firstName,
-        lastName,
-        email,
-        phone,
+        firstName: derivedFirstName,
+        lastName: derivedLastName,
+        email: cleanEmail,
+        phone: derivedPhone,
         password, // Will be hashed after verification
         role: role || 'employee',
       },
@@ -79,16 +104,18 @@ export const register = async (req: Request, res: Response, next: NextFunction) 
     });
 
     // Send OTP email
-    await sendVerificationOTPEmail(email, otp);
+    await sendVerificationOTPEmail(cleanEmail, otp);
+    console.log(`[BACKEND AUTH] Verification OTP email sent successfully to ${cleanEmail}`);
 
     res.status(200).json({
       success: true,
       message: 'OTP sent to your email. Please verify to complete registration.',
       data: {
-        email,
+        email: cleanEmail,
       },
     });
   } catch (error) {
+    console.error('[BACKEND AUTH] Register Step 1 Error:', error);
     next(error);
   }
 };
@@ -96,28 +123,40 @@ export const register = async (req: Request, res: Response, next: NextFunction) 
 // Complete Registration - Step 2: Verify OTP and create user
 export const completeRegistration = async (req: Request, res: Response, next: NextFunction) => {
   try {
+    console.log('[BACKEND AUTH] === COMPLETE REGISTRATION STEP 2 REQUEST ===');
+    console.log('[BACKEND AUTH] Body:', { email: req.body.email, otp: req.body.otp });
+
     const { email, otp } = req.body;
+
+    if (!email || !otp) {
+      console.log('[BACKEND AUTH] Complete registration failed: Missing email or OTP');
+      throw new AppError('Email and OTP are required', 400, 'MISSING_FIELDS');
+    }
+
+    const cleanEmail = email.toLowerCase().trim();
 
     // Find valid OTP for registration
     const otpRecord = await OTP.findOne({
       type: 'registration',
-      'metadata.email': email,
-      otp,
+      'metadata.email': cleanEmail,
+      otp: String(otp).trim(),
       isVerified: false,
+      expiresAt: { $gt: new Date() },
     }).sort({ createdAt: -1 });
 
     if (!otpRecord) {
+      console.log(`[BACKEND AUTH] Registration OTP verification failed: Invalid or expired OTP for ${cleanEmail}`);
       throw new AppError('Invalid or expired OTP', 400, 'INVALID_OTP');
     }
 
-    // Check if email matches
-    if (otpRecord.metadata?.email !== email) {
-      throw new AppError('Email does not match registration data', 400, 'EMAIL_MISMATCH');
+    if (!otpRecord.metadata?.password) {
+      throw new AppError('Registration session expired. Please register again.', 400, 'REGISTRATION_EXPIRED');
     }
 
     // Check if user already exists
-    const existingUser = await User.findOne({ email });
+    const existingUser = await User.findOne({ email: cleanEmail });
     if (existingUser) {
+      console.log(`[BACKEND AUTH] Registration completion failed: User with email ${cleanEmail} already exists`);
       throw new AppError('User with this email already exists', 400, 'USER_EXISTS');
     }
 
@@ -135,15 +174,17 @@ export const completeRegistration = async (req: Request, res: Response, next: Ne
       try {
         // Try to create user with this ID
         const user = await User.create({
-          firstName: otpRecord.metadata.firstName,
-          lastName: otpRecord.metadata.lastName,
-          email: otpRecord.metadata.email,
-          phone: otpRecord.metadata.phone,
+          firstName: otpRecord.metadata.firstName || cleanEmail.split('@')[0] || 'User',
+          lastName: otpRecord.metadata.lastName || '',
+          email: cleanEmail,
+          phone: otpRecord.metadata.phone || '',
           password: hashedPassword,
           role: otpRecord.metadata.role || 'employee',
           employeeId,
           isActive: true,
         });
+
+        console.log(`[BACKEND AUTH] User created successfully: ID=${user._id}, Email=${user.email}, EmployeeID=${user.employeeId}`);
 
         // Mark OTP as verified
         otpRecord.isVerified = true;
@@ -169,6 +210,8 @@ export const completeRegistration = async (req: Request, res: Response, next: Ne
           isActive: true,
           expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000), // 24 hours
         });
+
+        console.log('[BACKEND AUTH] Session created and tokens issued for new user');
 
         res.status(201).json({
           success: true,
@@ -197,6 +240,7 @@ export const completeRegistration = async (req: Request, res: Response, next: Ne
 
     throw new AppError('Unable to generate unique employee ID. Please contact support.', 500, 'ID_GENERATION_FAILED');
   } catch (error) {
+    console.error('[BACKEND AUTH] Complete Registration Error:', error);
     next(error);
   }
 };
@@ -204,16 +248,26 @@ export const completeRegistration = async (req: Request, res: Response, next: Ne
 // Login
 export const login = async (req: Request, res: Response, next: NextFunction) => {
   try {
+    console.log('[BACKEND AUTH] === LOGIN REQUEST ===');
+    console.log('[BACKEND AUTH] Body:', { email: req.body.email, rememberMe: req.body.rememberMe });
+
     const { email, password, rememberMe } = req.body;
+    if (!email || !password) {
+      console.log('[BACKEND AUTH] Login failed: Missing email or password');
+      throw new AppError('Email and password are required', 400, 'MISSING_FIELDS');
+    }
+
+    const cleanEmail = email.toLowerCase().trim();
     const ipAddress = req.ip || req.socket.remoteAddress || 'unknown';
     const userAgent = req.headers['user-agent'] || 'unknown';
 
     // Find user
-    const user = await User.findOne({ email });
+    const user = await User.findOne({ email: cleanEmail });
     if (!user) {
+      console.log(`[BACKEND AUTH] Login failed: User with email ${cleanEmail} not found`);
       await LoginHistory.create({
         userId: new mongoose.Types.ObjectId(),
-        email,
+        email: cleanEmail,
         status: 'failed',
         failureReason: 'User not found',
         ipAddress,
@@ -224,9 +278,10 @@ export const login = async (req: Request, res: Response, next: NextFunction) => 
 
     // Check if user is active
     if (!user.isActive) {
+      console.log(`[BACKEND AUTH] Login failed: User account ${cleanEmail} is inactive`);
       await LoginHistory.create({
         userId: user._id,
-        email,
+        email: cleanEmail,
         status: 'failed',
         failureReason: 'Account not active',
         ipAddress,
@@ -238,6 +293,7 @@ export const login = async (req: Request, res: Response, next: NextFunction) => 
     // Verify password
     const isPasswordValid = await comparePassword(password, user.password);
     if (!isPasswordValid) {
+      console.log(`[BACKEND AUTH] Login failed: Invalid password for ${cleanEmail}`);
       throw new AppError('Invalid credentials', 401, 'INVALID_CREDENTIALS');
     }
 
@@ -288,11 +344,10 @@ export const login = async (req: Request, res: Response, next: NextFunction) => 
     // Update last login safely without triggering full document validation on legacy user fields
     await User.updateOne({ _id: user._id }, { $set: { lastLogin: new Date() } });
 
-
     // Log successful login
     await LoginHistory.create({
       userId: user._id,
-      email,
+      email: cleanEmail,
       status: 'success',
       ipAddress,
       deviceInfo,
@@ -311,11 +366,9 @@ export const login = async (req: Request, res: Response, next: NextFunction) => 
         });
         await sendLoginSuccessEmail(user.email, userName, ipAddress, deviceString, loginTimeStr);
       } catch (err) {
-        console.error('Failed to send login notification email:', err);
+        console.error('[BACKEND AUTH] Failed to send login notification email:', err);
       }
     })();
-
-    // Console log user details after successful login
 
     console.log('=== USER LOGIN SUCCESS ===');
     console.log('User ID:', user._id.toString());
@@ -327,6 +380,7 @@ export const login = async (req: Request, res: Response, next: NextFunction) => 
     console.log('Login Time:', new Date().toISOString());
     console.log('IP Address:', ipAddress);
     console.log('==========================');
+
     res.cookie('refreshToken', refreshToken, {
       httpOnly: true,
       secure: process.env.NODE_ENV === 'production',
@@ -346,10 +400,13 @@ export const login = async (req: Request, res: Response, next: NextFunction) => 
           email: user.email,
           role: user.role,
           employeeId: user.employeeId,
+          firstName: user.firstName,
+          lastName: user.lastName,
         },
       },
     });
   } catch (error) {
+    console.error('[BACKEND AUTH] Login Error:', error);
     next(error);
   }
 };
@@ -430,14 +487,15 @@ export const verifyEmailOTP = async (req: Request, res: Response, next: NextFunc
 
     let filter: any = {
       type: 'email_verification',
-      otp,
+      otp: String(otp).trim(),
       isVerified: false,
+      expiresAt: { $gt: new Date() },
     };
 
     if (userId) {
       filter.userId = userId;
     } else if (email) {
-      filter['metadata.email'] = email;
+      filter['metadata.email'] = email.toLowerCase().trim();
     }
 
     const otpRecord = await OTP.findOne(filter).sort({ createdAt: -1 });
@@ -465,10 +523,14 @@ export const verifyEmailOTP = async (req: Request, res: Response, next: NextFunc
 // Unified Reset Password Controller (Handles sending OTP & resetting password)
 export const resetPassword = async (req: Request, res: Response, next: NextFunction) => {
   try {
+    console.log('[BACKEND AUTH] === RESET PASSWORD REQUEST ===');
+    console.log('[BACKEND AUTH] Body:', { email: req.body.email, hasOtp: !!req.body.otp, action: req.body.action });
+
     const { email, newPassword, confirmPassword, action } = req.body;
     const rawOtp = req.body.otp;
 
     if (!email || typeof email !== 'string') {
+      console.log('[BACKEND AUTH] Reset Password failed: Missing email');
       throw new AppError('Email is required', 400, 'MISSING_EMAIL');
     }
 
@@ -477,6 +539,7 @@ export const resetPassword = async (req: Request, res: Response, next: NextFunct
 
     // 1. If OTP or newPassword is not supplied (or action is explicitly set to send OTP), generate & dispatch OTP
     if (!otp || !newPassword || action === 'request_otp' || action === 'send_otp') {
+      console.log(`[BACKEND AUTH] Processing OTP request for email: ${cleanEmail}`);
       const user = await User.findOne({
         email: {
           $regex: '^' + cleanEmail.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$',
@@ -485,6 +548,7 @@ export const resetPassword = async (req: Request, res: Response, next: NextFunct
       });
 
       if (!user) {
+        console.log(`[BACKEND AUTH] Reset Password OTP: No user found for ${cleanEmail} (returning masked success)`);
         return res.status(200).json({
           success: true,
           message: 'If an account exists with this email, a reset OTP has been sent.',
@@ -499,14 +563,17 @@ export const resetPassword = async (req: Request, res: Response, next: NextFunct
       });
 
       const generatedOtp = generateOTP();
+      console.log(`[BACKEND AUTH] Generated Password Reset OTP for ${cleanEmail}: ${generatedOtp}`);
+
       await OTP.create({
         userId: user._id,
         type: 'password_reset',
         otp: generatedOtp,
-        expiresAt: new Date(Date.now() + OTP_EXPIRY_MS), // Never expires (100 years)
+        expiresAt: new Date(Date.now() + getOtpExpiryMs()),
       });
 
       await sendPasswordResetOTPEmail(user.email, generatedOtp);
+      console.log(`[BACKEND AUTH] Password Reset OTP email dispatched to ${user.email}`);
 
       return res.status(200).json({
         success: true,
@@ -515,12 +582,15 @@ export const resetPassword = async (req: Request, res: Response, next: NextFunct
     }
 
     // 2. Perform Password Reset using OTP
+    console.log(`[BACKEND AUTH] Attempting password reset execution for ${cleanEmail} with OTP: ${otp}`);
     if (newPassword !== confirmPassword) {
+      console.log('[BACKEND AUTH] Password reset failed: Passwords do not match');
       throw new AppError('Passwords do not match', 400, 'PASSWORD_MISMATCH');
     }
 
     const passwordValidation = validatePasswordStrength(newPassword);
     if (!passwordValidation.isValid) {
+      console.log('[BACKEND AUTH] Password reset failed: Weak password');
       throw new AppError(passwordValidation.errors.join(', '), 400, 'WEAK_PASSWORD');
     }
 
@@ -532,6 +602,7 @@ export const resetPassword = async (req: Request, res: Response, next: NextFunct
     });
 
     if (!user) {
+      console.log(`[BACKEND AUTH] Password reset execution failed: User not found for ${cleanEmail}`);
       throw new AppError('User not found', 404, 'USER_NOT_FOUND');
     }
 
@@ -544,6 +615,7 @@ export const resetPassword = async (req: Request, res: Response, next: NextFunct
     }).sort({ createdAt: -1 });
 
     if (!otpRecord) {
+      console.log(`[BACKEND AUTH] Password reset failed: Invalid or expired OTP (${otp}) for user ${cleanEmail}`);
       throw new AppError('Invalid or expired OTP', 400, 'INVALID_OTP');
     }
 
@@ -560,6 +632,8 @@ export const resetPassword = async (req: Request, res: Response, next: NextFunct
       { isActive: false }
     );
 
+    console.log(`[BACKEND AUTH] Password reset successful for user ID ${user._id} (${user.email})`);
+
     // Send password reset success email asynchronously
     (async () => {
       try {
@@ -570,7 +644,7 @@ export const resetPassword = async (req: Request, res: Response, next: NextFunct
         });
         await sendPasswordResetSuccessEmail(user.email, resetTimeStr);
       } catch (err) {
-        console.error('Failed to send password reset success email:', err);
+        console.error('[BACKEND AUTH] Failed to send password reset success email:', err);
       }
     })();
 
@@ -580,6 +654,7 @@ export const resetPassword = async (req: Request, res: Response, next: NextFunct
     });
 
   } catch (error) {
+    console.error('[BACKEND AUTH] Reset Password Error:', error);
     return next(error);
   }
 };
@@ -588,20 +663,57 @@ export const resetPassword = async (req: Request, res: Response, next: NextFunct
 // Resend OTP for Registration, Verification, or Password Reset
 export const resendOTP = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
   try {
-    const { email, userId, type } = req.body;
+    console.log('[BACKEND AUTH] === RESEND OTP REQUEST ===');
+    console.log('[BACKEND AUTH] Body:', {
+      email: req.body.email,
+      userId: req.body.userId,
+      type: req.body.type,
+      hasPassword: Boolean(req.body.password),
+    });
+
+    const { email, userId, type, password, role, firstName, lastName, phone } = req.body;
+    const targetEmail = typeof email === 'string' ? email.toLowerCase().trim() : '';
 
     // 1. Handle Registration OTP resend (before user document exists)
     if (type === 'registration') {
-      const targetEmail = email;
       if (!targetEmail) {
+        console.log('[BACKEND AUTH] Resend OTP failed: Missing email for registration');
         throw new AppError('Email is required to resend registration OTP', 400, 'MISSING_EMAIL');
       }
 
-      // Find previous OTP metadata
+      // Prevent resending registration OTP if user is already registered
+      const existingUser = await findUserByEmailCaseInsensitive(targetEmail);
+      if (existingUser) {
+        throw new AppError('User with this email already exists. Please sign in.', 400, 'USER_EXISTS');
+      }
+
+      // Find previous OTP metadata so password/profile details are preserved
       const lastOtp = await OTP.findOne({
         type: 'registration',
         'metadata.email': targetEmail,
       }).sort({ createdAt: -1 });
+
+      const preservedMetadata = lastOtp?.metadata?.password
+        ? lastOtp.metadata
+        : password
+          ? {
+              firstName: firstName || targetEmail.split('@')[0] || 'User',
+              lastName: lastName || '',
+              email: targetEmail,
+              phone: phone || '',
+              password,
+              role: role || 'employee',
+            }
+          : null;
+
+      if (!preservedMetadata) {
+        console.log(`[BACKEND AUTH] Resend Registration OTP failed: No pending registration metadata for ${targetEmail}`);
+        throw new AppError(
+          'Registration session expired. Please go back and submit the registration form again.',
+          400,
+          'REGISTRATION_EXPIRED'
+        );
+      }
 
       // Delete older unverified registration OTPs
       await OTP.deleteMany({
@@ -611,11 +723,13 @@ export const resendOTP = async (req: Request, res: Response, next: NextFunction)
       });
 
       const otp = generateOTP();
+      console.log(`[BACKEND AUTH] Resent Registration OTP for ${targetEmail}: ${otp}`);
+
       await OTP.create({
         type: 'registration',
         otp,
-        expiresAt: new Date(Date.now() + OTP_EXPIRY_MS),
-        metadata: lastOtp?.metadata || { email: targetEmail, role: 'employee' },
+        expiresAt: new Date(Date.now() + getOtpExpiryMs()),
+        metadata: preservedMetadata,
         ipAddress: req.ip,
       });
 
@@ -632,11 +746,14 @@ export const resendOTP = async (req: Request, res: Response, next: NextFunction)
       let targetUser = null;
       if (userId) {
         targetUser = await User.findById(userId);
-      } else if (email) {
-        targetUser = await User.findOne({ email });
+      } else if (targetEmail) {
+        targetUser = await findUserByEmailCaseInsensitive(targetEmail);
+      } else {
+        throw new AppError('Email is required to resend password reset OTP', 400, 'MISSING_EMAIL');
       }
 
       if (!targetUser) {
+        console.log(`[BACKEND AUTH] Resend Password Reset OTP: User not found for email ${targetEmail}`);
         return res.status(200).json({
           success: true,
           message: 'If an account exists with this email, a reset OTP has been sent.',
@@ -650,11 +767,13 @@ export const resendOTP = async (req: Request, res: Response, next: NextFunction)
       });
 
       const otp = generateOTP();
+      console.log(`[BACKEND AUTH] Resent Password Reset OTP for ${targetUser.email}: ${otp}`);
+
       await OTP.create({
         userId: targetUser._id,
         type: 'password_reset',
         otp,
-        expiresAt: new Date(Date.now() + OTP_EXPIRY_MS),
+        expiresAt: new Date(Date.now() + getOtpExpiryMs()),
       });
 
       await sendPasswordResetOTPEmail(targetUser.email, otp);
@@ -667,28 +786,35 @@ export const resendOTP = async (req: Request, res: Response, next: NextFunction)
 
     // 3. Handle User-bound Email Verification OTP resend
     let targetUser = null;
-    if (userId) {
+    if (userId && mongoose.Types.ObjectId.isValid(userId)) {
       targetUser = await User.findById(userId);
-    } else if (email) {
-      targetUser = await User.findOne({ email });
+    }
+    if (!targetUser && targetEmail) {
+      targetUser = await findUserByEmailCaseInsensitive(targetEmail);
     }
 
     if (!targetUser) {
       throw new AppError('User not found for OTP resend', 404, 'USER_NOT_FOUND');
     }
 
+    const otpType = type || 'email_verification';
+
     await OTP.deleteMany({
       userId: targetUser._id,
-      type: type || 'email_verification',
+      type: otpType,
       isVerified: false,
     });
 
     const otp = generateOTP();
+    console.log(`[BACKEND AUTH] Resent ${otpType} OTP for ${targetUser.email}: ${otp}`);
+
     await OTP.create({
       userId: targetUser._id,
-      type: type || 'email_verification',
+      type: otpType,
       otp,
-      expiresAt: new Date(Date.now() + OTP_EXPIRY_MS),
+      expiresAt: new Date(Date.now() + getOtpExpiryMs()),
+      metadata: { email: targetUser.email.toLowerCase().trim() },
+      ipAddress: req.ip,
     });
 
     await sendVerificationOTPEmail(targetUser.email, otp);
@@ -698,6 +824,7 @@ export const resendOTP = async (req: Request, res: Response, next: NextFunction)
       message: `New OTP sent successfully to ${targetUser.email}`,
     });
   } catch (error) {
+    console.error('[BACKEND AUTH] Resend OTP Error:', error);
     next(error);
   }
 };

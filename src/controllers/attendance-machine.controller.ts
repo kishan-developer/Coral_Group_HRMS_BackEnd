@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { BiometricDevice, IBiometricDevice } from '../models/biometric-device.model';
 import { biometricDeviceService } from '../services/biometricDevice.service';
+import { uploadToS3 } from '../config/s3.config';
 
 // Get all attendance machines
 export const getAttendanceMachines = async (_req: Request, res: Response) => {
@@ -330,12 +331,28 @@ export const getDeviceConfigurations = async (_req: Request, res: Response) => {
   }
 };
 
-// Upload device logo
+// Upload device logo (stores in AWS S3 if file is provided)
 export const uploadDeviceLogo = async (req: Request, res: Response) => {
   try {
-    // In production, this would handle file upload to cloud storage
-    const { brand, logoUrl } = req.body;
-    
+    const { brand } = req.body;
+    let { logoUrl } = req.body;
+
+    if (req.file) {
+      logoUrl = await uploadToS3(
+        req.file.buffer,
+        req.file.originalname,
+        req.file.mimetype,
+        'images/devices'
+      );
+    }
+
+    if (!logoUrl) {
+      return res.status(400).json({
+        success: false,
+        message: 'Provide either an image file or logoUrl',
+      });
+    }
+
     return res.status(200).json({
       success: true,
       data: {

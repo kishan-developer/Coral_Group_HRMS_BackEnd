@@ -17,6 +17,11 @@ import {
   getWeeklyTrend,
 } from '../../controllers/attendance.controller';
 import { syncAttendance, syncAllDevices } from '../../controllers/biometric.controller';
+import {
+  csvUpload,
+  importAttendanceCsv,
+  downloadImportTemplate,
+} from '../../controllers/attendance/attendance-import.controller';
 import { authMiddleware } from '../../middleware/auth.middleware';
 import { body, param, query } from 'express-validator';
 
@@ -63,6 +68,10 @@ router.get('/hourly-punch', authMiddleware, getHourlyPunchDistribution);
 router.get('/department-breakdown', authMiddleware, getDepartmentAttendance);
 router.get('/recent-activities', authMiddleware, getRecentActivities);
 router.get('/weekly-trend', authMiddleware, getWeeklyTrend);
+
+// CSV import routes (attendance machine logs & manager-prepared records)
+router.post('/import', authMiddleware, csvUpload.single('file'), importAttendanceCsv);
+router.get('/import/template', authMiddleware, downloadImportTemplate);
 
 // Biometric sync routes (convenience endpoints)
 router.post('/biometric/sync/:deviceId', authMiddleware, param('deviceId').notEmpty(), syncAttendance);

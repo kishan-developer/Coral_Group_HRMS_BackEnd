@@ -3,15 +3,18 @@ import { User } from '../models/user.model';
 import { Employee } from '../models/employee.model';
 import { Attendance } from '../models/attendance.model';
 import { Leave } from '../models/leave.model';
+import { LeaveBalance } from '../models/leave-balance.model';
 import { Department } from '../models/department.model';
 import { Reimbursement } from '../models/reimbursement.model';
 import AuditLog from '../models/audit-log.model';
 import bcrypt from 'bcryptjs';
+import { hashPassword } from '../utils/password.util';
 import { v4 as uuidv4 } from 'uuid';
 import multer from 'multer';
 import csv from 'csv-parser';
 import xlsx from 'xlsx';
 import { AppError } from '../middleware/error.middleware';
+import { uploadToS3, deleteFromS3 } from '../config/s3.config';
 
 // Get all users with filters
 export const getUsers = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
@@ -148,11 +151,28 @@ export const getUserById = async (req: Request, res: Response, next: NextFunctio
   }
 };
 
-// Create new user
+// Create new user (works for Web Dashboard & Mobile Attendance App login)
 export const createUser = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
   try {
-    const { employeeId, email, password, role, firstName, lastName, department, designation, companyId, mobile } = req.body;
-    const userId = (req as any).user?.id;
+    const {
+      employeeId,
+      email,
+      password,
+      role,
+      firstName,
+      lastName,
+      department,
+      designation,
+      companyId,
+      mobile,
+      phone,
+      workType,
+      joiningDate,
+      salary,
+      branch,
+      employmentType,
+    } = req.body;
+    const actorUserId = (req as any).userId || (req as any).user?.id;
 
     // Validate required fields
     if (!email) {
@@ -168,9 +188,11 @@ export const createUser = async (req: Request, res: Response, next: NextFunction
       throw new AppError('Role is required', 400, 'MISSING_ROLE');
     }
 
+    const cleanEmail = String(email).toLowerCase().trim();
+
     // Validate email format
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!emailRegex.test(email)) {
+    if (!emailRegex.test(cleanEmail)) {
       throw new AppError('Invalid email format', 400, 'INVALID_EMAIL_FORMAT');
     }
 
@@ -181,68 +203,100 @@ export const createUser = async (req: Request, res: Response, next: NextFunction
     }
 
     // Auto-generate employeeId if not provided
-    const finalEmployeeId = employeeId || `EMP${Date.now()}`;
+    const finalEmployeeId = employeeId ? String(employeeId).trim() : `CG-EMP-${Date.now().toString().slice(-6)}`;
 
     // Check if user already exists for this employee
-    if (finalEmployeeId) {
-      const existingUser = await User.findOne({ employeeId: finalEmployeeId });
-      if (existingUser) {
-        throw new AppError(`User already exists for employee ID ${finalEmployeeId}`, 400, 'USER_ALREADY_EXISTS_FOR_EMPLOYEE');
-      }
+    const existingUser = await User.findOne({ employeeId: finalEmployeeId });
+    if (existingUser) {
+      throw new AppError(`User already exists for employee ID ${finalEmployeeId}`, 400, 'USER_ALREADY_EXISTS_FOR_EMPLOYEE');
     }
 
     // Check if email already exists
-    const existingEmail = await User.findOne({ email });
+    const existingEmail = await User.findOne({ email: cleanEmail });
     if (existingEmail) {
-      throw new AppError(`User with email ${email} already exists`, 400, 'EMAIL_ALREADY_EXISTS');
+      throw new AppError(`User with email ${cleanEmail} already exists`, 400, 'EMAIL_ALREADY_EXISTS');
     }
 
-    // Hash password
-    const salt = await bcrypt.genSalt(10);
-    const hashedPassword = await bcrypt.hash(password, salt);
+    const hashedPassword = await hashPassword(password);
+    const resolvedWorkType = ['Office', 'Remote', 'On Field'].includes(workType) ? workType : 'Office';
+    const resolvedJoiningDate = joiningDate ? new Date(joiningDate) : new Date();
+    const resolvedPhone = mobile || phone || '';
 
-    // Create user with employee ID
+    // Create user with login credentials
     const user = new User({
       employeeId: finalEmployeeId,
-      email,
+      email: cleanEmail,
       password: hashedPassword,
       role,
       isActive: true,
-      firstName: firstName || '',
+      firstName: firstName || cleanEmail.split('@')[0],
       lastName: lastName || '',
+      phone: resolvedPhone,
+      mobile: resolvedPhone,
       department: department || '',
       designation: designation || '',
-      companyId: companyId || '',
+      branch: branch || '',
+      workType: resolvedWorkType,
+      joiningDate: resolvedJoiningDate,
+      employmentType: employmentType || 'full-time',
+      salary: salary ? Number(salary) : undefined,
+      salaryCurrency: 'INR',
+      company: companyId || '',
     });
 
     await user.save();
 
-    // Create employee record
-    const employee = new Employee({
-      employeeId: finalEmployeeId,
-      firstName: firstName || email.split('@')[0],
-      lastName: lastName || '',
-      email,
-      phone: mobile || '',
-      departmentId: department || '',
-      roleId: role || '',
-      joiningDate: new Date(),
-      status: 'Active',
-      workType: 'Office',
+    // Create matching Employee record if not already present
+    const existingEmployeeRecord = await Employee.findOne({
+      $or: [{ employeeId: finalEmployeeId }, { email: cleanEmail }],
     });
 
-    await employee.save();
-    // Log the action
-    await AuditLog.create({
-      userId,
-      action: 'create',
-      module: 'users',
-      entityType: 'User',
-      entityId: user.id,
-      description: `Created new user with email ${email} and employeeId ${finalEmployeeId}`,
-      ipAddress: req.ip,
-      userAgent: req.get('user-agent'),
-    });
+    if (!existingEmployeeRecord) {
+      await Employee.create({
+        employeeId: finalEmployeeId,
+        firstName: firstName || cleanEmail.split('@')[0],
+        lastName: lastName || '',
+        email: cleanEmail,
+        phone: resolvedPhone,
+        departmentId: department || '',
+        roleId: role || '',
+        joiningDate: resolvedJoiningDate,
+        status: 'Active',
+        workType: resolvedWorkType,
+      });
+    }
+
+    // Initialize LeaveBalance for current year so Mobile App Leave screen shows live data
+    const currentYear = new Date().getFullYear();
+    await LeaveBalance.findOneAndUpdate(
+      { employeeId: finalEmployeeId, year: currentYear },
+      {
+        $setOnInsert: {
+          userId: user._id.toString(),
+          employeeId: finalEmployeeId,
+          year: currentYear,
+          casualLeave: 12,
+          sickLeave: 8,
+          earnedLeave: 15,
+          unpaidLeave: 0,
+        },
+      },
+      { upsert: true, new: true }
+    );
+
+    // Log the action safely
+    if (actorUserId) {
+      await AuditLog.create({
+        userId: actorUserId,
+        action: 'create',
+        module: 'users',
+        entityType: 'User',
+        entityId: user.id,
+        description: `Created new user with email ${cleanEmail} and employeeId ${finalEmployeeId}`,
+        ipAddress: req.ip,
+        userAgent: req.get('user-agent'),
+      }).catch(() => {});
+    }
 
     return res.status(201).json({
       success: true,
@@ -250,10 +304,56 @@ export const createUser = async (req: Request, res: Response, next: NextFunction
         id: user.id,
         employeeId: user.employeeId,
         email: user.email,
+        firstName: user.firstName,
+        lastName: user.lastName,
         role: user.role,
+        department: user.department,
+        designation: user.designation,
+        workType: user.workType,
         isActive: user.isActive,
       },
-      message: `User created successfully with email ${email}`,
+      message: `Employee account created successfully for ${cleanEmail}`,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// Reset / update employee password (HR Manager & Super Admin)
+export const resetEmployeePassword = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+  try {
+    const { id } = req.params;
+    const { password } = req.body;
+    const actorUserId = (req as any).userId || (req as any).user?.id;
+
+    if (!password || String(password).length < 8) {
+      throw new AppError('New password must be at least 8 characters long', 400, 'INVALID_PASSWORD_LENGTH');
+    }
+
+    const user = await User.findById(id);
+    if (!user) {
+      throw new AppError('User not found', 404, 'USER_NOT_FOUND');
+    }
+
+    const hashedPassword = await hashPassword(String(password));
+    await User.updateOne({ _id: user._id }, { $set: { password: hashedPassword, isActive: true } });
+
+    if (actorUserId) {
+      await AuditLog.create({
+        userId: actorUserId,
+        action: 'update',
+        module: 'users',
+        entityType: 'User',
+        entityId: user.id,
+        description: `Updated login password for ${user.email}`,
+        ipAddress: req.ip,
+        userAgent: req.get('user-agent'),
+      }).catch(() => {});
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Password updated successfully for ${user.email}`,
     });
   } catch (error) {
     next(error);
@@ -735,7 +835,7 @@ const storage = multer.memoryStorage();
 const upload = multer({
   storage,
   limits: {
-    fileSize: 5 * 1024 * 1024, // 5MB limit
+    fileSize: 10 * 1024 * 1024, // 10MB limit
   },
   fileFilter: (_req, file, cb) => {
     const allowedTypes = [
@@ -747,6 +847,7 @@ const upload = multer({
       'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
       'image/jpeg',
       'image/png',
+      'image/webp',
     ];
     if (allowedTypes.includes(file.mimetype)) {
       cb(null, true);
@@ -756,7 +857,7 @@ const upload = multer({
   },
 });
 
-// Upload document for user profile
+// Upload document for user profile (stores in AWS S3)
 export const uploadDocument = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
   try {
     const { id } = req.params;
@@ -780,15 +881,21 @@ export const uploadDocument = async (req: Request, res: Response, next: NextFunc
       throw new AppError('No file uploaded', 400, 'NO_FILE');
     }
 
-    // For now, store file as base64 (in production, use S3 or cloud storage)
-    const fileBase64 = req.file.buffer.toString('base64');
-    const fileUrl = `data:${req.file.mimetype};base64,${fileBase64}`;
+    const folder = req.file.mimetype.startsWith('image/')
+      ? `images/users/${id}`
+      : `documents/users/${id}`;
+    const fileUrl = await uploadToS3(
+      req.file.buffer,
+      req.file.originalname,
+      req.file.mimetype,
+      folder
+    );
 
     const document = {
       name: req.file.originalname,
       url: fileUrl,
       type: req.file.mimetype,
-      category: 'other' as const,
+      category: (req.body?.category as any) || ('other' as const),
       size: req.file.size,
       uploadedAt: new Date(),
       isVerified: false,
@@ -804,14 +911,14 @@ export const uploadDocument = async (req: Request, res: Response, next: NextFunc
     return res.json({
       success: true,
       data: document,
-      message: 'Document uploaded successfully',
+      message: 'Document uploaded to AWS S3 successfully',
     });
   } catch (error) {
     next(error);
   }
 };
 
-// Delete document from user profile
+// Delete document from user profile (also deletes from AWS S3)
 export const deleteDocument = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
   try {
     const { id } = req.params;
@@ -834,6 +941,13 @@ export const deleteDocument = async (req: Request, res: Response, next: NextFunc
 
     if (!user.documents || user.documents.length === 0) {
       throw new AppError('No documents found', 404, 'NO_DOCUMENTS');
+    }
+
+    const docToDelete = user.documents.find(doc => doc.name === documentName);
+    if (docToDelete?.url && (docToDelete.url.startsWith('http://') || docToDelete.url.startsWith('https://'))) {
+      await deleteFromS3(docToDelete.url).catch((err) => {
+        console.warn('Failed to delete object from S3:', err?.message || err);
+      });
     }
 
     user.documents = user.documents.filter(doc => doc.name !== documentName);

@@ -35,6 +35,8 @@ import attendanceMachinesRoutes from './attendance-machines.routes';
 import queryRoutes from './query.routes';
 import brochureRoutes from './brochure.routes';
 import emailRoutes from './email.routes';
+import uploadRoutes from './upload.routes';
+import taskRoutes from './task.routes';
 
 const router = Router();
 
@@ -47,6 +49,7 @@ router.use('/overtime', overtimeRoutes);
 router.use('/regularization', regularizationRoutes);
 router.use('/attendance', attendanceRoutes);
 router.use('/leaves', leaveRoutes);
+router.use('/leave', leaveRoutes);
 router.use('/performance', performanceRoutes);
 router.use('/kpis', kpiRoutes);
 router.use('/reimbursements', reimbursementRoutes);
@@ -74,5 +77,7 @@ router.use('/attendance-machines', attendanceMachinesRoutes);
 router.use('/queries', queryRoutes);
 router.use('/brochure', brochureRoutes);
 router.use('/email', emailRoutes);
+router.use('/uploads', uploadRoutes);
+router.use('/tasks', taskRoutes);
 
 export default router;

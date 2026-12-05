@@ -13,6 +13,7 @@
     "seed:leave-types": "tsx src/seeds/leave-type.seed.ts",
     "seed:superadmin": "tsx src/seeds/superadmin.seed.ts",
     "seed:hrmanager": "tsx src/seeds/hrmanager.seed.ts",
+    "seed:employee": "tsx src/seeds/employee.seed.ts",
     "seed:dashboard-data": "tsx src/seeds/dashboard-live-data.seed.ts"
   },
   "keywords": [

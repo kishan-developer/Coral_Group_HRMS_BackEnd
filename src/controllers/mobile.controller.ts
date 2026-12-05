@@ -3,6 +3,8 @@ import { AppError } from '../middleware/error.middleware';
 import { Device } from '../models/device.model';
 import { User } from '../models/user.model';
 import { Attendance } from '../models/attendance.model';
+import { Holiday } from '../models/holiday.model';
+import { isS3Configured, uploadBase64ToS3 } from '../config/s3.config';
 
 // Push Notification - Register Device
 export const registerDevice = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
@@ -290,6 +292,13 @@ export const checkInWithLocation = async (req: Request, res: Response, next: Nex
       }
     }
 
+    // Upload base64 selfie image to AWS S3 if configured
+    let selfieUrl = selfie;
+    if (selfie && typeof selfie === 'string' && selfie.startsWith('data:image/') && isS3Configured()) {
+      const uploaded = await uploadBase64ToS3(selfie, `images/attendance/${userId}`, 'checkin-selfie');
+      selfieUrl = uploaded.url;
+    }
+
     // Allow multiple check-ins per day - create new attendance record
     const attendance = await Attendance.create({
       userId,
@@ -297,7 +306,7 @@ export const checkInWithLocation = async (req: Request, res: Response, next: Nex
       date: today,
       punchInTime: checkInTime,
       punchInLocation: { latitude, longitude, address },
-      punchInSelfie: selfie,
+      punchInSelfie: selfieUrl,
       status: 'Present',
       shiftId: user.shiftId,
     });
@@ -372,9 +381,16 @@ export const checkOutWithLocation = async (req: Request, res: Response, next: Ne
     const diffMs = checkOutDate.getTime() - checkInDate.getTime();
     const totalHours = (diffMs / (1000 * 60 * 60)).toFixed(2);
 
+    // Upload base64 selfie image to AWS S3 if configured
+    let selfieUrl = selfie;
+    if (selfie && typeof selfie === 'string' && selfie.startsWith('data:image/') && isS3Configured()) {
+      const uploaded = await uploadBase64ToS3(selfie, `images/attendance/${userId}`, 'checkout-selfie');
+      selfieUrl = uploaded.url;
+    }
+
     attendance.punchOutTime = checkOutTime;
     attendance.punchOutLocation = { latitude, longitude, address };
-    attendance.punchOutSelfie = selfie;
+    attendance.punchOutSelfie = selfieUrl;
     attendance.totalHours = parseFloat(totalHours);
     attendance.status = 'Present';
 
@@ -411,16 +427,90 @@ export const getPendingActions = async (_req: Request, res: Response, next: Next
 // Offline Sync - Upload Offline Data
 export const uploadOfflineData = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
   try {
+    const userId = (req as any).userId;
     const { actions } = req.body;
 
-    // TODO: Implement actual offline data processing
-    // This would process each action (check-in, check-out, leave request, etc.)
-    
+    if (!Array.isArray(actions)) {
+      throw new AppError('Actions array is required', 400, 'MISSING_ACTIONS');
+    }
+
+    const user = await User.findById(userId);
+    if (!user) {
+      throw new AppError('User not found', 404, 'USER_NOT_FOUND');
+    }
+
+    const sorted = [...actions].sort(
+      (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+    );
+    const results: Array<{ id: string; status: 'synced' | 'skipped' | 'failed'; reason?: string }> = [];
+
+    for (const action of sorted) {
+      const at = new Date(action.timestamp);
+      if (isNaN(at.getTime())) {
+        results.push({ id: action.id, status: 'failed', reason: 'Invalid timestamp' });
+        continue;
+      }
+
+      const date = new Date(at);
+      date.setHours(0, 0, 0, 0);
+      const time = at.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+      const location = { latitude: action.latitude, longitude: action.longitude, address: action.address };
+
+      if (action.type === 'CHECK_IN') {
+        const existing = await Attendance.findOne({ userId, date });
+        if (existing) {
+          results.push({ id: action.id, status: 'skipped', reason: 'Attendance already exists for this day' });
+          continue;
+        }
+        await Attendance.create({
+          userId,
+          employeeId: user.employeeId,
+          date,
+          punchInTime: time,
+          punchInLocation: location,
+          punchInSelfie: action.selfie,
+          status: 'Present',
+          shiftId: user.shiftId,
+          notes: 'Synced from offline queue',
+        });
+        results.push({ id: action.id, status: 'synced' });
+      } else if (action.type === 'CHECK_OUT') {
+        const attendance = await Attendance.findOne({
+          userId,
+          date,
+          punchInTime: { $exists: true },
+          punchOutTime: { $exists: false },
+        }).sort({ createdAt: -1 });
+        if (!attendance) {
+          results.push({ id: action.id, status: 'failed', reason: 'No open check-in for this day' });
+          continue;
+        }
+        const diffMs =
+          new Date(`2000-01-01 ${time}`).getTime() - new Date(`2000-01-01 ${attendance.punchInTime}`).getTime();
+        const totalHours = parseFloat((diffMs / (1000 * 60 * 60)).toFixed(2));
+        attendance.punchOutTime = time;
+        attendance.punchOutLocation = location;
+        attendance.punchOutSelfie = action.selfie;
+        attendance.totalHours = totalHours;
+        if (totalHours > 9) {
+          attendance.overtimeHours = parseFloat((totalHours - 9).toFixed(2));
+        }
+        await attendance.save();
+        results.push({ id: action.id, status: 'synced' });
+      } else {
+        results.push({ id: action.id, status: 'failed', reason: `Unknown action type: ${action.type}` });
+      }
+    }
+
     return res.json({
       success: true,
       message: 'Offline data uploaded successfully',
       data: {
-        processed: actions?.length || 0,
+        processed: results.length,
+        synced: results.filter(r => r.status === 'synced').length,
+        skipped: results.filter(r => r.status === 'skipped').length,
+        failed: results.filter(r => r.status === 'failed').length,
+        results,
       },
     });
   } catch (error) {
@@ -726,7 +816,10 @@ export const getMyLeaveBalance = async (req: Request, res: Response, next: NextF
 
     return res.json({
       success: true,
-      data: leaveBalance,
+      data: {
+        ...leaveBalance.toObject(),
+        totalAvailable: leaveBalance.casualLeave + leaveBalance.sickLeave + leaveBalance.earnedLeave,
+      },
     });
   } catch (error) {
     next(error);
@@ -736,22 +829,9 @@ export const getMyLeaveBalance = async (req: Request, res: Response, next: NextF
 // Mobile Leave - Get Upcoming Holidays
 export const getUpcomingHolidays = async (_req: Request, res: Response, next: NextFunction): Promise<any> => {
   try {
-    // TODO: Implement actual holiday retrieval from database
     const today = new Date();
-    const holidays = [
-      {
-        id: '1',
-        name: 'Independence Day',
-        date: new Date(today.getFullYear(), 7, 15),
-        type: 'National Holiday',
-      },
-      {
-        id: '2',
-        name: 'Republic Day',
-        date: new Date(today.getFullYear(), 0, 26),
-        type: 'National Holiday',
-      },
-    ];
+    today.setHours(0, 0, 0, 0);
+    const holidays = await Holiday.find({ date: { $gte: today } }).sort({ date: 1 }).limit(10);
 
     return res.json({
       success: true,
@@ -762,11 +842,63 @@ export const getUpcomingHolidays = async (_req: Request, res: Response, next: Ne
   }
 };
 
-// Mobile Payslip - Get Recent Payslips
-export const getRecentPayslips = async (_req: Request, res: Response, next: NextFunction): Promise<any> => {
+// Mobile Payslip - Get Recent Payslips (calculated from real User salary + Attendance records)
+export const getRecentPayslips = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
   try {
-    // TODO: Implement actual payslip retrieval from database
-    const payslips: any[] = [];
+    const { userId } = req.params;
+    const user = await User.findById(userId).select('salary salaryCurrency firstName lastName employeeId');
+    if (!user) {
+      throw new AppError('User not found', 404, 'USER_NOT_FOUND');
+    }
+
+    const monthlySummary = await Attendance.aggregate([
+      { $match: { userId: user._id } },
+      {
+        $group: {
+          _id: { year: { $year: '$date' }, month: { $month: '$date' } },
+          daysPresent: {
+            $sum: { $cond: [{ $in: ['$status', ['Present', 'Half Day']] }, 1, 0] },
+          },
+          totalHours: { $sum: { $ifNull: ['$totalHours', 0] } },
+          lastDate: { $max: '$date' },
+        },
+      },
+      { $sort: { '_id.year': -1, '_id.month': -1 } },
+      { $limit: 12 },
+    ]);
+
+    const baseSalary = Number(user.salary || 0);
+    const monthNames = [
+      'January', 'February', 'March', 'April', 'May', 'June',
+      'July', 'August', 'September', 'October', 'November', 'December',
+    ];
+
+    const payslips = monthlySummary.map((entry) => {
+      const monthName = monthNames[(entry._id.month || 1) - 1] || 'Month';
+      const year = entry._id.year;
+      const workingDays = 26;
+      const calculatedNet =
+        baseSalary > 0
+          ? Math.round((baseSalary / workingDays) * Math.min(entry.daysPresent, workingDays))
+          : 0;
+
+      return {
+        _id: `${user._id}-${year}-${entry._id.month}`,
+        month: `${monthName} ${year}`,
+        year,
+        monthNumber: entry._id.month,
+        daysPresent: entry.daysPresent,
+        totalHours: Number((entry.totalHours || 0).toFixed(1)),
+        grossSalary: baseSalary,
+        netSalary: calculatedNet.toLocaleString('en-IN'),
+        currency: user.salaryCurrency || 'INR',
+        issuedDate: new Date(entry.lastDate).toLocaleDateString('en-IN', {
+          day: '2-digit',
+          month: 'short',
+          year: 'numeric',
+        }),
+      };
+    });
 
     return res.json({
       success: true,

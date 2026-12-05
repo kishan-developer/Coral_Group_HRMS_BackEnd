@@ -62,9 +62,6 @@ export const sendEmail = async (
     console.log(`Email sent to ${to}`);
   } catch (error) {
     console.error('Error sending email via SMTP:', error);
-    if (process.env.NODE_ENV !== 'production') {
-      return;
-    }
     throw error;
   }
 };
@@ -353,8 +350,8 @@ export const sendPasswordResetOTPEmail = async (
 ): Promise<void> => {
   const subject = '🔑 Password Reset OTP - Coral Group HRMS';
   const preheader = `Your 6-digit password reset code is ${otp}. Single Use Only.`;
-  const frontendUrl = process.env.FRONTEND_URL || 'http://localhost:3000';
-  const resetLink = `${frontendUrl.trim().replace(/\/+$/, '')}/auth/reset-password?email=${encodeURIComponent(email)}`;
+  const dashboardUrl = process.env.DASHBOARD_URL || process.env.FRONTEND_URL || 'http://localhost:3001';
+  const resetLink = `${dashboardUrl.trim().replace(/\/+$/, '')}/auth/reset-password?email=${encodeURIComponent(email)}`;
 
   const contentHtml = `
     <h2 class="headline">Password Reset Security Verification</h2>

@@ -69,7 +69,7 @@ export const createJoiningLink = async (req: Request, res: Response, next: NextF
       data: {
         id: joiningForm._id,
         token: joiningForm.token,
-        joiningUrl: `${process.env.FRONTEND_URL || 'http://localhost:3001'}/joining/${joiningForm.token}`,
+        joiningUrl: `${(process.env.FRONTEND_URL || 'http://localhost:3000').replace(/\/+$/, '')}/joining/${joiningForm.token}`,
         employeeName: joiningForm.employeeName,
         email: joiningForm.email,
         departmentId: joiningForm.departmentId,
@@ -223,7 +223,7 @@ export const submitJoiningForm = async (req: Request, res: Response, next: NextF
       message: 'Joining form submitted successfully',
       data: {
         referenceId,
-        joiningUrl: `${process.env.FRONTEND_URL || 'http://localhost:3001'}/joining/success?ref=${referenceId}`,
+        joiningUrl: `${(process.env.FRONTEND_URL || 'http://localhost:3000').replace(/\/+$/, '')}/joining/success?ref=${referenceId}`,
       },
     });
   } catch (error) {
@@ -276,7 +276,7 @@ export const resendJoiningLink = async (req: Request, res: Response, next: NextF
     }
 
     // TODO: Send email with joining link
-    const joiningUrl = `${process.env.FRONTEND_URL || 'http://localhost:3001'}/joining/${joiningForm.token}`;
+    const joiningUrl = `${(process.env.FRONTEND_URL || 'http://localhost:3000').replace(/\/+$/, '')}/joining/${joiningForm.token}`;
     console.log('Resending joining link email to:', joiningForm.email, 'URL:', joiningUrl);
 
     res.status(200).json({
