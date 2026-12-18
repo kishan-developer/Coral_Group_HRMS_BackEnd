@@ -38,6 +38,8 @@ coverage/
 # Temporary files
 tmp/
 temp/
+uploads/*
+!uploads/.gitkeep
 
 # Large files (PDFs, etc.)
 src/BROCHURE/

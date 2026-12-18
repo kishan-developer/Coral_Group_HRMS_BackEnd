@@ -911,7 +911,7 @@ export const uploadDocument = async (req: Request, res: Response, next: NextFunc
     return res.json({
       success: true,
       data: document,
-      message: 'Document uploaded to AWS S3 successfully',
+      message: 'Document uploaded successfully',
     });
   } catch (error) {
     next(error);

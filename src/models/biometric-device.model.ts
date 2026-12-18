@@ -106,8 +106,6 @@ const biometricDeviceSchema = new Schema<IBiometricDevice>(
   }
 );
 
-biometricDeviceSchema.index({ deviceId: 1 });
-biometricDeviceSchema.index({ serialNumber: 1 });
 biometricDeviceSchema.index({ companyId: 1, isActive: 1 });
 
 export const BiometricDevice = mongoose.model<IBiometricDevice>('BiometricDevice', biometricDeviceSchema);

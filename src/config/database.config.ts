@@ -8,7 +8,8 @@ export const connectDatabase = async (): Promise<boolean> => {
       throw new Error('MONGODB_URI is not defined in environment variables');
     }
 
-    console.log('Connecting to MONGODB_URI:', mongoUri);
+    const maskedUri = mongoUri.replace(/\/\/([^:]+):([^@]+)@/, '//$1:***@');
+    console.log('Connecting to MONGODB_URI:', maskedUri);
     await mongoose.connect(mongoUri, {
       serverSelectionTimeoutMS: 30000, // 30 seconds timeout
       socketTimeoutMS: 45000, // 45 seconds socket timeout

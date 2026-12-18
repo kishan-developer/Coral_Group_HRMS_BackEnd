@@ -2,11 +2,11 @@ import { Request, Response, NextFunction } from 'express';
 import multer from 'multer';
 import { AppError } from '../middleware/error.middleware';
 import {
-  uploadFileToS3,
-  deleteFromS3,
-  getSignedUrl,
-  verifyS3Connection,
-} from '../config/s3.config';
+  uploadFile,
+  deleteStoredFile,
+  getStoredFileUrl,
+  verifyStorageConnection,
+} from '../config/storage.config';
 
 const ALLOWED_MIME_TYPES = new Set([
   // Images
@@ -72,16 +72,18 @@ const resolveFolder = (req: Request, mimetype: string): string => {
   return 'files';
 };
 
-// GET /api/v1/uploads/verify-s3
+// GET /api/v1/uploads/verify-storage (and legacy /verify-s3)
 export const verifyS3 = async (_req: Request, res: Response, next: NextFunction): Promise<void> => {
   try {
-    const status = await verifyS3Connection();
+    const status = await verifyStorageConnection();
     res.status(status.connected ? 200 : 503).json({
       success: status.connected,
       data: status,
       message: status.connected
-        ? `Connected to AWS S3 bucket "${status.bucket}" (${status.region})`
-        : `Failed to connect to AWS S3: ${status.error}`,
+        ? status.cloudinaryConfigured
+          ? `Storage ready: Cloudinary (${status.cloudinaryCloudName}) for images + local /uploads folder`
+          : 'Storage ready: local /uploads folder (add CLOUDINARY_* env vars to enable Cloudinary for images)'
+        : `Storage check failed: ${status.error}`,
     });
   } catch (error) {
     next(error);
@@ -100,7 +102,7 @@ export const uploadSingleFile = async (
     }
 
     const folder = resolveFolder(req, req.file.mimetype);
-    const uploaded = await uploadFileToS3(
+    const uploaded = await uploadFile(
       req.file.buffer,
       req.file.originalname,
       req.file.mimetype,
@@ -113,13 +115,17 @@ export const uploadSingleFile = async (
         name: req.file.originalname,
         url: uploaded.url,
         key: uploaded.key,
+        provider: uploaded.provider,
         bucket: uploaded.bucket,
         type: req.file.mimetype,
         size: req.file.size,
         folder,
         uploadedAt: new Date(),
       },
-      message: 'File uploaded to AWS S3 successfully',
+      message:
+        uploaded.provider === 'cloudinary'
+          ? 'Image uploaded to Cloudinary successfully'
+          : 'File uploaded to /uploads folder successfully',
     });
   } catch (error) {
     next(error);
@@ -141,7 +147,7 @@ export const uploadMultipleFiles = async (
     const uploadedFiles = await Promise.all(
       files.map(async (file) => {
         const folder = resolveFolder(req, file.mimetype);
-        const uploaded = await uploadFileToS3(
+        const uploaded = await uploadFile(
           file.buffer,
           file.originalname,
           file.mimetype,
@@ -151,6 +157,7 @@ export const uploadMultipleFiles = async (
           name: file.originalname,
           url: uploaded.url,
           key: uploaded.key,
+          provider: uploaded.provider,
           bucket: uploaded.bucket,
           type: file.mimetype,
           size: file.size,
@@ -163,7 +170,7 @@ export const uploadMultipleFiles = async (
     res.status(201).json({
       success: true,
       data: uploadedFiles,
-      message: `${uploadedFiles.length} file(s) uploaded to AWS S3 successfully`,
+      message: `${uploadedFiles.length} file(s) uploaded successfully`,
     });
   } catch (error) {
     next(error);
@@ -184,7 +191,7 @@ export const createSignedFileUrl = async (
       throw new AppError('File "url" or "key" is required', 400, 'MISSING_FILE_TARGET');
     }
 
-    const signedUrl = await getSignedUrl(target, expiresIn);
+    const signedUrl = await getStoredFileUrl(target);
 
     res.status(200).json({
       success: true,
@@ -192,7 +199,7 @@ export const createSignedFileUrl = async (
         signedUrl,
         expiresIn,
       },
-      message: 'Signed URL generated successfully',
+      message: 'File URL resolved successfully',
     });
   } catch (error) {
     next(error);
@@ -211,11 +218,11 @@ export const deleteUploadedFile = async (
       throw new AppError('File "url" or "key" is required', 400, 'MISSING_FILE_TARGET');
     }
 
-    await deleteFromS3(target);
+    await deleteStoredFile(target);
 
     res.status(200).json({
       success: true,
-      message: 'File deleted from AWS S3 successfully',
+      message: 'File deleted successfully',
     });
   } catch (error) {
     next(error);

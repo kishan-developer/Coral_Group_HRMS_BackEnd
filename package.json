@@ -25,7 +25,6 @@
   "license": "ISC",
   "dependencies": {
     "@clerk/backend": "^3.4.14",
-    "aws-sdk": "^2.1500.0",
     "axios": "^1.18.0",
     "bcryptjs": "^2.4.3",
     "cookie-parser": "^1.4.7",

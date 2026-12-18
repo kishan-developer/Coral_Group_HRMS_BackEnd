@@ -11,19 +11,20 @@ import {
 
 const router = Router();
 
-// Verify AWS S3 bucket connection
+// Verify storage status (Cloudinary + local /uploads folder)
+router.get('/verify-storage', authMiddleware, verifyS3);
 router.get('/verify-s3', authMiddleware, verifyS3);
 
-// Upload a single image, document, or file to AWS S3
+// Upload a single image (Cloudinary or /uploads) or document (/uploads)
 router.post('/single', authMiddleware, s3MulterUpload.single('file'), uploadSingleFile);
 
-// Upload multiple images, documents, or files to AWS S3 (up to 10)
+// Upload multiple images or documents (up to 10)
 router.post('/multiple', authMiddleware, s3MulterUpload.array('files', 10), uploadMultipleFiles);
 
-// Generate temporary signed URL for private S3 objects
+// Resolve file URL
 router.post('/signed-url', authMiddleware, createSignedFileUrl);
 
-// Delete an object from AWS S3
+// Delete an uploaded file from Cloudinary or /uploads
 router.delete('/', authMiddleware, deleteUploadedFile);
 
 export default router;
