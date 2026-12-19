@@ -32,6 +32,9 @@ const configuredOrigins = [
   process.env.FRONTEND_URL,
   process.env.DASHBOARD_URL,
   ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : []),
+  'https://hrms.dashboard.coral-group.cloud',
+  'http://localhost:3000',
+  'http://localhost:3001',
 ]
   .map((o) => o?.trim().replace(/\/+$/, ''))
   .filter((o): o is string => Boolean(o));

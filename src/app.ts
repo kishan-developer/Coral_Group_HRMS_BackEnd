@@ -31,6 +31,7 @@ const allowedOrigins = [
   ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',') : []),
   'http://localhost:3000',
   'http://localhost:3001',
+  'https://hrms.dashboard.coral-group.cloud',
 ]
   .map((origin) => origin?.trim().replace(/\/+$/, ''))
   .filter((origin): origin is string => Boolean(origin));
