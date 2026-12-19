@@ -5,6 +5,7 @@ import {
   sendPushNotification,
   getRegisteredDevices,
   verifyLocation,
+  reverseGeocode,
   getAllowedLocations,
   addAllowedLocation,
   updateAllowedLocation,
@@ -41,6 +42,7 @@ router.get('/devices/:userId', authMiddleware, param('userId').isMongoId(), getR
 
 // GPS Location APIs
 router.post('/verify-location', authMiddleware, verifyLocation);
+router.get('/reverse-geocode', authMiddleware, reverseGeocode);
 router.get('/allowed-locations', authMiddleware, getAllowedLocations);
 router.post('/allowed-locations', authMiddleware, addAllowedLocation);
 router.put('/allowed-locations/:id', authMiddleware, param('id').isString(), updateAllowedLocation);

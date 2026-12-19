@@ -858,3 +858,49 @@ export const resendOTP = async (req: Request, res: Response, next: NextFunction)
   }
 };
 
+// Change Password (Authenticated User — uses same password strength rules as Register/Reset)
+export const changePassword = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+  try {
+    const userId = (req as any).userId;
+    const { currentPassword, newPassword } = req.body;
+
+    if (!userId) {
+      throw new AppError('Authentication required', 401, 'UNAUTHORIZED');
+    }
+    if (!currentPassword || !newPassword) {
+      throw new AppError('Current password and new password are required', 400, 'MISSING_FIELDS');
+    }
+
+    const passwordValidation = validatePasswordStrength(newPassword);
+    if (!passwordValidation.isValid) {
+      throw new AppError(passwordValidation.errors.join(', '), 400, 'WEAK_PASSWORD');
+    }
+
+    const user = await User.findById(userId).select('+password');
+    if (!user) {
+      throw new AppError('User not found', 404, 'USER_NOT_FOUND');
+    }
+
+    const isCurrentValid = await comparePassword(currentPassword, user.password);
+    if (!isCurrentValid) {
+      throw new AppError('Current password is incorrect', 400, 'INVALID_CURRENT_PASSWORD');
+    }
+
+    const isSameAsOld = await comparePassword(newPassword, user.password);
+    if (isSameAsOld) {
+      throw new AppError('New password must be different from your current password', 400, 'SAME_PASSWORD');
+    }
+
+    const hashedPassword = await hashPassword(newPassword);
+    await User.updateOne({ _id: user._id }, { $set: { password: hashedPassword } });
+
+    return res.status(200).json({
+      success: true,
+      message: 'Password updated successfully!',
+    });
+  } catch (error) {
+    console.error('[BACKEND AUTH] Change Password Error:', error);
+    next(error);
+  }
+};
+

@@ -696,14 +696,23 @@ export const getLiveAttendanceOverview = async (
         ? att.breaks.some((b: any) => b.startTime && !b.endTime)
         : false;
 
+      const rawSessions = Array.isArray(att?.sessions) ? att.sessions : [];
+      const activeSession = [...rawSessions].reverse().find((s: any) => !s.checkOutTime) || null;
+      const latestSession = rawSessions.length > 0 ? rawSessions[rawSessions.length - 1] : null;
+      const sessionsCount = rawSessions.length || (hasIn ? 1 : 0);
+      const crossSiteCount = rawSessions.filter((s: any) => Boolean(s.isCrossSite)).length;
+      const sitesVisited: string[] = Array.isArray(att?.sitesVisited) ? att.sitesVisited : [];
+
       let liveStatus: 'Present' | 'Late' | 'On Break' | 'Absent' | 'Offline' | 'Leave' = 'Absent';
       if (att) {
         if (att.status === 'Leave') {
           liveStatus = 'Leave';
-        } else if (hasIn && hasOut) {
-          liveStatus = 'Offline';
         } else if (activeBreak) {
           liveStatus = 'On Break';
+        } else if (activeSession) {
+          liveStatus = att.isLate || att.status === 'Late' ? 'Late' : 'Present';
+        } else if (hasIn && hasOut) {
+          liveStatus = 'Offline';
         } else if (att.isLate || att.status === 'Late') {
           liveStatus = 'Late';
         } else if (hasIn || att.status === 'Present' || att.status === 'Half-Day') {
@@ -711,9 +720,36 @@ export const getLiveAttendanceOverview = async (
         }
       }
 
-      // Compute working duration cleanly (live ticking if still checked in today)
+      // Compute working duration cleanly: sum of completed sessions + live elapsed time of any active session
       let durationMins = 0;
-      if (att?.totalHours && att.totalHours > 0) {
+      if (rawSessions.length > 0) {
+        for (const s of rawSessions) {
+          if (s.checkOutTime) {
+            if (s.durationMinutes && s.durationMinutes > 0) {
+              durationMins += s.durationMinutes;
+            } else if (s.checkInTimestamp && s.checkOutTimestamp) {
+              durationMins += Math.max(
+                0,
+                Math.round(
+                  (new Date(s.checkOutTimestamp).getTime() - new Date(s.checkInTimestamp).getTime()) /
+                    60000
+                )
+              );
+            }
+          } else if (isToday && s.checkInTimestamp) {
+            durationMins += Math.max(
+              0,
+              Math.round((now.getTime() - new Date(s.checkInTimestamp).getTime()) / 60000)
+            );
+          } else if (isToday && s.checkInTime) {
+            const sInMins = parseTimeToMinutes(s.checkInTime);
+            const nowMins = now.getHours() * 60 + now.getMinutes();
+            if (sInMins !== null && nowMins >= sInMins) {
+              durationMins += nowMins - sInMins;
+            }
+          }
+        }
+      } else if (att?.totalHours && att.totalHours > 0) {
         durationMins = Math.round(att.totalHours * 60);
       } else if (hasIn) {
         const inMins = parseTimeToMinutes(att.punchInTime);
@@ -735,31 +771,52 @@ export const getLiveAttendanceOverview = async (
         }
       }
 
-      const formatLocationLabel = (locObj?: any): string => {
+      const formatLocationLabel = (locObj?: any, siteNameFallback?: string): string => {
+        if (siteNameFallback && String(siteNameFallback).trim()) {
+          return String(siteNameFallback).trim();
+        }
         if (!locObj) return '—';
         if (locObj.address && String(locObj.address).trim()) {
           return String(locObj.address).trim();
         }
-        if (locObj.latitude != null && locObj.longitude != null && (locObj.latitude !== 0 || locObj.longitude !== 0)) {
+        if (
+          locObj.latitude != null &&
+          locObj.longitude != null &&
+          (locObj.latitude !== 0 || locObj.longitude !== 0)
+        ) {
           return `${Number(locObj.latitude).toFixed(4)}, ${Number(locObj.longitude).toFixed(4)}`;
         }
         return '—';
       };
 
-      const punchInLocationLabel = formatLocationLabel(att?.punchInLocation);
-      const punchOutLocationLabel = formatLocationLabel(att?.punchOutLocation);
+      // Use active/latest session for live Punch-In location & latest closed session for Punch-Out location
+      const effectiveInLoc = activeSession?.checkInLocation || latestSession?.checkInLocation || att?.punchInLocation || null;
+      const effectiveOutLoc = activeSession
+        ? null
+        : latestSession?.checkOutLocation || att?.punchOutLocation || null;
+
+      const punchInLocationLabel = formatLocationLabel(
+        effectiveInLoc,
+        activeSession?.checkInSiteName || latestSession?.checkInSiteName
+      );
+      const punchOutLocationLabel = activeSession
+        ? '—'
+        : formatLocationLabel(effectiveOutLoc, latestSession?.checkOutSiteName);
+
       const locationLabel =
-        punchOutLocationLabel !== '—'
+        activeSession?.checkInSiteName ||
+        (punchOutLocationLabel !== '—'
           ? punchOutLocationLabel
           : punchInLocationLabel !== '—'
           ? punchInLocationLabel
-          : 'Not Punched';
+          : 'Not Punched');
 
-      const rawSessions = Array.isArray(att?.sessions) ? att.sessions : [];
-      const activeSession = [...rawSessions].reverse().find((s: any) => !s.checkOutTime) || null;
-      const sessionsCount = rawSessions.length || (hasIn ? 1 : 0);
-      const crossSiteCount = rawSessions.filter((s: any) => Boolean(s.isCrossSite)).length;
-      const sitesVisited: string[] = Array.isArray(att?.sitesVisited) ? att.sitesVisited : [];
+      const displayPunchIn = activeSession
+        ? formatDisplayTime(activeSession.checkInTime)
+        : formatDisplayTime(att?.punchInTime);
+      const displayPunchOut = activeSession
+        ? '—'
+        : formatDisplayTime(latestSession?.checkOutTime || att?.punchOutTime);
 
       return {
         id: att?._id ? String(att._id) : uid,
@@ -773,8 +830,8 @@ export const getLiveAttendanceOverview = async (
         shift: att?.shiftStartTime && att?.shiftEndTime
           ? `${att.shiftStartTime} - ${att.shiftEndTime}`
           : '09:00 AM - 08:00 PM',
-        punchIn: formatDisplayTime(att?.punchInTime),
-        punchOut: formatDisplayTime(att?.punchOutTime),
+        punchIn: displayPunchIn,
+        punchOut: displayPunchOut,
         workingHours: formatDurationMinutes(durationMins),
         totalHoursNum: Number((durationMins / 60).toFixed(2)),
         status: liveStatus,
@@ -784,10 +841,10 @@ export const getLiveAttendanceOverview = async (
         location: locationLabel,
         punchInLocationLabel,
         punchOutLocationLabel,
-        punchInLocation: att?.punchInLocation || null,
-        punchOutLocation: att?.punchOutLocation || null,
-        punchInSelfie: att?.punchInSelfie || null,
-        punchOutSelfie: att?.punchOutSelfie || null,
+        punchInLocation: effectiveInLoc,
+        punchOutLocation: effectiveOutLoc,
+        punchInSelfie: activeSession?.checkInSelfie || att?.punchInSelfie || null,
+        punchOutSelfie: activeSession ? null : latestSession?.checkOutSelfie || att?.punchOutSelfie || null,
         sessions: rawSessions,
         sessionsCount,
         crossSiteCount,
@@ -823,20 +880,36 @@ export const getLiveAttendanceOverview = async (
     }).length;
     const activeNow = records.filter((r) => r.inOut === 'IN').length;
 
-    // Hourly punch distribution (7AM..6PM -> hours 7..18)
+    // Hourly punch distribution (7AM..8PM -> 12 buckets mapped 7..18+, counting ALL multi-site sessions!)
     const hourLabels = ['7AM', '8AM', '9AM', '10AM', '11AM', '12PM', '1PM', '2PM', '3PM', '4PM', '5PM', '6PM'];
     const hourlyIn = new Array(12).fill(0);
     const hourlyOut = new Array(12).fill(0);
     for (const rec of dayRecords) {
-      const inM = parseTimeToMinutes(rec.punchInTime);
-      if (inM !== null) {
-        const idx = Math.min(11, Math.max(0, Math.floor(inM / 60) - 7));
-        hourlyIn[idx]++;
-      }
-      const outM = parseTimeToMinutes(rec.punchOutTime);
-      if (outM !== null) {
-        const idx = Math.min(11, Math.max(0, Math.floor(outM / 60) - 7));
-        hourlyOut[idx]++;
+      const recSessions = Array.isArray(rec.sessions) && rec.sessions.length > 0 ? rec.sessions : null;
+      if (recSessions) {
+        for (const s of recSessions) {
+          const inM = parseTimeToMinutes(s.checkInTime);
+          if (inM !== null) {
+            const idx = Math.min(11, Math.max(0, Math.floor(inM / 60) - 7));
+            hourlyIn[idx]++;
+          }
+          const outM = parseTimeToMinutes(s.checkOutTime);
+          if (outM !== null) {
+            const idx = Math.min(11, Math.max(0, Math.floor(outM / 60) - 7));
+            hourlyOut[idx]++;
+          }
+        }
+      } else {
+        const inM = parseTimeToMinutes(rec.punchInTime);
+        if (inM !== null) {
+          const idx = Math.min(11, Math.max(0, Math.floor(inM / 60) - 7));
+          hourlyIn[idx]++;
+        }
+        const outM = parseTimeToMinutes(rec.punchOutTime);
+        if (outM !== null) {
+          const idx = Math.min(11, Math.max(0, Math.floor(outM / 60) - 7));
+          hourlyOut[idx]++;
+        }
       }
     }
 

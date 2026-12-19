@@ -117,6 +117,14 @@ export interface IUser extends Document {
     name: string;
     proficiency: 'basic' | 'intermediate' | 'advanced' | 'fluent';
   }>;
+
+  // Notification Preferences
+  notificationPreferences?: {
+    emailNotifications: boolean;
+    attendanceReminders: boolean;
+    leaveUpdates: boolean;
+    payslipAlerts: boolean;
+  };
   
   createdAt: Date;
   updatedAt: Date;
@@ -495,6 +503,14 @@ const userSchema = new Schema<IUser>(
         default: 'basic',
       },
     }],
+
+    // Notification Preferences
+    notificationPreferences: {
+      emailNotifications: { type: Boolean, default: true },
+      attendanceReminders: { type: Boolean, default: true },
+      leaveUpdates: { type: Boolean, default: true },
+      payslipAlerts: { type: Boolean, default: true },
+    },
   },
   {
     timestamps: true,

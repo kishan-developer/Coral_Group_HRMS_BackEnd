@@ -17,6 +17,8 @@ import {
   upload,
   uploadDocument,
   deleteDocument,
+  getNotificationPreferences,
+  updateNotificationPreferences,
 } from '../../controllers/user.controller';
 import { authMiddleware } from '../../middleware/auth.middleware';
 import { rbacMiddleware } from '../../middleware/rbac.middleware';
@@ -110,6 +112,30 @@ router.patch(
   [param('id').isString().notEmpty()],
   validate,
   deactivateUser
+);
+
+// GET /api/v1/users/:id/notification-preferences - Get user notification preferences
+router.get(
+  '/:id/notification-preferences',
+  authMiddleware,
+  [param('id').isString().notEmpty()],
+  validate,
+  getNotificationPreferences
+);
+
+// PUT /api/v1/users/:id/notification-preferences - Update user notification preferences
+router.put(
+  '/:id/notification-preferences',
+  authMiddleware,
+  [
+    param('id').isString().notEmpty(),
+    body('emailNotifications').optional().isBoolean(),
+    body('attendanceReminders').optional().isBoolean(),
+    body('leaveUpdates').optional().isBoolean(),
+    body('payslipAlerts').optional().isBoolean(),
+  ],
+  validate,
+  updateNotificationPreferences
 );
 
 // GET /api/users/:id - Get user by ID (no auth for testing)

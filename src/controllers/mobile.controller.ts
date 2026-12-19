@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import axios from 'axios';
 import { AppError } from '../middleware/error.middleware';
 import { Device } from '../models/device.model';
 import { User } from '../models/user.model';
@@ -6,6 +7,78 @@ import { Attendance, IAttendance, IAttendanceSession } from '../models/attendanc
 import { Holiday } from '../models/holiday.model';
 import { WorkLocation, ensureDefaultWorkLocations } from '../models/work-location.model';
 import { isS3Configured, uploadBase64ToS3 } from '../config/s3.config';
+
+const reverseGeocodeCache = new Map<string, { address: string; expiresAt: number }>();
+const GEOCODE_CACHE_TTL_MS = 1000 * 60 * 30; // 30 minutes
+
+const reverseGeocodeCoords = async (latitude: number, longitude: number): Promise<string | null> => {
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return null;
+  if (latitude === 0 && longitude === 0) return null;
+
+  const cacheKey = `${latitude.toFixed(4)},${longitude.toFixed(4)}`;
+  const cached = reverseGeocodeCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.address;
+  }
+
+  try {
+    const response = await axios.get('https://nominatim.openstreetmap.org/reverse', {
+      params: {
+        format: 'jsonv2',
+        lat: latitude,
+        lon: longitude,
+        addressdetails: 1,
+      },
+      headers: {
+        'User-Agent': 'HRMS-Attendance-App/1.0',
+        'Accept-Language': 'en',
+      },
+      timeout: 4500,
+    });
+
+    const data = response.data;
+    const displayName: string | undefined = data?.display_name;
+    if (displayName && displayName.trim()) {
+      const cleanAddress = displayName.trim();
+      reverseGeocodeCache.set(cacheKey, {
+        address: cleanAddress,
+        expiresAt: Date.now() + GEOCODE_CACHE_TTL_MS,
+      });
+      return cleanAddress;
+    }
+  } catch (err) {
+    console.warn('Reverse geocoding failed (falling back to coordinates):', (err as Error)?.message);
+  }
+
+  return null;
+};
+
+// Reverse Geocode coordinates to human-readable text address
+export const reverseGeocode = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+  try {
+    const lat = Number(req.query.lat ?? req.query.latitude);
+    const lng = Number(req.query.lng ?? req.query.longitude);
+
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) {
+      throw new AppError('Valid latitude and longitude are required', 400, 'INVALID_COORDINATES');
+    }
+
+    const address =
+      (await reverseGeocodeCoords(lat, lng)) ||
+      `Lat ${lat.toFixed(6)}, Lng ${lng.toFixed(6)}`;
+
+    return res.json({
+      success: true,
+      data: {
+        latitude: lat,
+        longitude: lng,
+        address,
+      },
+    });
+  } catch (error) {
+    next(error);
+  }
+};
 
 const OFFICE_START_HOUR = 9; // 09:00 AM
 const OFFICE_END_HOUR = 20;  // 08:00 PM
@@ -50,13 +123,27 @@ const resolveSiteInfo = async (
   const lat = Number(latitude) || 0;
   const lng = Number(longitude) || 0;
 
+  let resolvedAddress = address?.trim() || '';
+  const isGenericAddress =
+    !resolvedAddress ||
+    resolvedAddress.startsWith('Web GPS') ||
+    resolvedAddress.startsWith('GPS (') ||
+    resolvedAddress.startsWith('Lat ');
+
+  if (isGenericAddress && (lat !== 0 || lng !== 0)) {
+    const geocoded = await reverseGeocodeCoords(lat, lng);
+    if (geocoded) {
+      resolvedAddress = geocoded;
+    }
+  }
+
   if (siteId) {
     const byId = locations.find((l) => String(l._id) === String(siteId));
     if (byId) {
       return {
         siteId: String(byId._id),
         siteName: byId.name,
-        address: address && !address.startsWith('Web GPS') ? address : `${byId.name} — ${byId.address}`,
+        address: resolvedAddress || `${byId.name} — ${byId.address}`,
         latitude: lat || byId.latitude,
         longitude: lng || byId.longitude,
       };
@@ -69,7 +156,7 @@ const resolveSiteInfo = async (
     return {
       siteId: byName ? String(byName._id) : undefined,
       siteName: byName ? byName.name : clean,
-      address: address?.trim() || (byName ? `${byName.name} — ${byName.address}` : clean),
+      address: resolvedAddress || (byName ? `${byName.name} — ${byName.address}` : clean),
       latitude: lat || byName?.latitude || 0,
       longitude: lng || byName?.longitude || 0,
     };
@@ -88,7 +175,7 @@ const resolveSiteInfo = async (
       return {
         siteId: String(nearest.loc._id),
         siteName: nearest.loc.name,
-        address: address?.trim() || `${nearest.loc.name} — ${nearest.loc.address}`,
+        address: resolvedAddress || `${nearest.loc.name} — ${nearest.loc.address}`,
         latitude: lat,
         longitude: lng,
       };
@@ -96,7 +183,7 @@ const resolveSiteInfo = async (
   }
 
   const fallbackLabel =
-    address?.trim() || (lat !== 0 || lng !== 0 ? `GPS (${lat.toFixed(4)}, ${lng.toFixed(4)})` : 'Remote / Field Site');
+    resolvedAddress || (lat !== 0 || lng !== 0 ? `GPS (${lat.toFixed(6)}, ${lng.toFixed(6)})` : 'Remote / Field Site');
   return {
     siteName: fallbackLabel,
     address: fallbackLabel,

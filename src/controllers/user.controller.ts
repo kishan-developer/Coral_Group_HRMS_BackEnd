@@ -1177,23 +1177,40 @@ export const bulkUploadUsers = async (req: Request, res: Response, next: NextFun
 export const getHRDashboardOverview = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
   try {
     const { period = 'Today', vertical = 'all' } = req.query;
-    const totalEmployees = await Employee.countDocuments();
-    const activeEmployees = await Employee.countDocuments({ status: 'Active' });
-    const inactiveEmployees = await Employee.countDocuments({ status: 'Inactive' });
 
     const now = new Date();
-    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59);
+    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
 
     const thirtyDaysAgo = new Date();
     thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
 
-    const newJoinees = await Employee.countDocuments({ joiningDate: { $gte: thirtyDaysAgo } });
-
-    // Today's attendance records
-    const attendanceToday = await Attendance.find({
-      date: { $gte: startOfDay, $lte: endOfDay }
-    }).lean();
+    const [
+      activeUsers,
+      inactiveUsersCount,
+      newJoineesCount,
+      attendanceToday,
+      allDepartments,
+      allEmployeesList,
+      rawRecentCheckins,
+      pendingLeaveCount,
+      pendingReimbursementCount,
+    ] = await Promise.all([
+      User.find({ isActive: true, role: { $ne: 'superadmin' } })
+        .select('firstName lastName email employeeId department role createdAt')
+        .lean(),
+      User.countDocuments({ isActive: false, role: { $ne: 'superadmin' } }),
+      User.countDocuments({ role: { $ne: 'superadmin' }, createdAt: { $gte: thirtyDaysAgo } }),
+      Attendance.find({ date: { $gte: startOfDay, $lte: endOfDay } }).lean(),
+      Department.find().lean(),
+      Employee.find().lean(),
+      Attendance.find({ date: { $gte: startOfDay, $lte: endOfDay }, punchInTime: { $exists: true } })
+        .sort({ updatedAt: -1 })
+        .limit(10)
+        .lean(),
+      Leave.countDocuments({ status: 'Pending' }),
+      Reimbursement.countDocuments({ status: 'Pending' }),
+    ]);
 
     const getLocationStr = (loc: any): string => {
       if (!loc) return '';
@@ -1201,82 +1218,109 @@ export const getHRDashboardOverview = async (req: Request, res: Response, next: 
       return loc.address || '';
     };
 
-    const presentCount = attendanceToday.filter(a => a.status === 'Present').length;
-    const lateCount = attendanceToday.filter(a => a.status === 'Late').length;
-    const absentCount = attendanceToday.filter(a => a.status === 'Absent').length;
-    const onLeaveCount = attendanceToday.filter(a => a.status === 'Leave').length;
-    const outdoorDutyCount = attendanceToday.filter(a => {
+    const totalStaff = activeUsers.length;
+    const presentCount = attendanceToday.filter(
+      (a) => a.status === 'Present' || (Boolean(a.punchInTime) && !a.isLate && a.status !== 'Leave')
+    ).length;
+    const lateCount = attendanceToday.filter((a) => a.isLate || a.status === 'Late').length;
+    const onLeaveCount = attendanceToday.filter((a) => a.status === 'Leave').length;
+    const totalPresentToday = attendanceToday.filter(
+      (a) => Boolean(a.punchInTime) || a.status === 'Present' || a.status === 'Late' || a.status === 'Half-Day'
+    ).length;
+    const absentCount = Math.max(0, totalStaff - totalPresentToday - onLeaveCount);
+    const outdoorDutyCount = attendanceToday.filter((a) => {
       const locStr = getLocationStr(a.punchInLocation).toLowerCase();
-      return locStr.includes('site') || locStr.includes('field');
+      return (
+        locStr.includes('site') ||
+        locStr.includes('field') ||
+        locStr.includes('gps') ||
+        (Array.isArray(a.sessions) && a.sessions.length > 1)
+      );
     }).length;
 
-    // Department-wise attendance aggregations
-    const allDepartments = await Department.find().lean();
-    const allEmployeesList = await Employee.find().lean();
+    // Department-wise attendance aggregations from real active users
+    const deptNames = Array.from(
+      new Set([
+        ...allDepartments.map((d) => d.name),
+        ...activeUsers.map((u) => u.department || 'General'),
+      ])
+    );
+    const departmentInsights = deptNames
+      .map((deptName) => {
+        const deptUsers = activeUsers.filter((u) => (u.department || 'General') === deptName);
+        if (deptUsers.length === 0) return null;
+        const deptUserIds = new Set(deptUsers.map((u) => String(u._id)));
+        const deptEmpIds = new Set(deptUsers.map((u) => String(u.employeeId || '')));
+        const deptAttendance = attendanceToday.filter(
+          (a) => deptUserIds.has(String(a.userId)) || deptEmpIds.has(String(a.employeeId))
+        );
 
-    const departmentInsights = allDepartments.map((dept) => {
-      const deptEmployees = allEmployeesList.filter(e => e.departmentId === dept._id.toString());
-      const deptEmpIds = deptEmployees.map(e => e.employeeId);
-      const deptAttendance = attendanceToday.filter(a => deptEmpIds.includes(a.employeeId));
+        const dPresent = deptAttendance.filter(
+          (a) => Boolean(a.punchInTime) || a.status === 'Present' || a.status === 'Late'
+        ).length;
+        const dLeave = deptAttendance.filter((a) => a.status === 'Leave').length;
+        const dAbsent = Math.max(0, deptUsers.length - dPresent - dLeave);
+        const dGps = deptAttendance.filter((a) => {
+          const locStr = getLocationStr(a.punchInLocation).toLowerCase();
+          return locStr.includes('site') || locStr.includes('field') || locStr.includes('gps');
+        }).length;
 
-      const dPresent = deptAttendance.filter(a => a.status === 'Present' || a.status === 'Late').length;
-      const dAbsent = deptAttendance.filter(a => a.status === 'Absent').length;
-      const dLeave = deptAttendance.filter(a => a.status === 'Leave').length;
-      const dGps = deptAttendance.filter(a => {
-        const locStr = getLocationStr(a.punchInLocation).toLowerCase();
-        return locStr.includes('site') || locStr.includes('field');
-      }).length;
-      const dTotal = deptEmployees.length || 1;
+        return {
+          name: deptName,
+          total: deptUsers.length,
+          present: dPresent,
+          absent: dAbsent,
+          leave: dLeave,
+          gps: dGps,
+          attendanceRate: Math.round((dPresent / deptUsers.length) * 100),
+        };
+      })
+      .filter(Boolean);
+
+    const recentCheckins = rawRecentCheckins.map((c: any) => {
+      const matchedUser = activeUsers.find(
+        (u) => String(u._id) === String(c.userId) || (u.employeeId && u.employeeId === c.employeeId)
+      );
+      const matchedEmp = allEmployeesList.find((e) => e.employeeId === c.employeeId);
+      const empName = matchedUser
+        ? `${matchedUser.firstName || ''} ${matchedUser.lastName || ''}`.trim() || matchedUser.email
+        : matchedEmp
+        ? `${matchedEmp.firstName} ${matchedEmp.lastName}`.trim()
+        : c.employeeId || 'Employee';
+
+      const sessions = Array.isArray(c.sessions) ? c.sessions : [];
+      const latestSession = sessions.length > 0 ? sessions[sessions.length - 1] : null;
+      const locStr =
+        latestSession?.checkInSiteName ||
+        getLocationStr(latestSession?.checkInLocation || c.punchInLocation);
+      const isGps =
+        locStr.toLowerCase().includes('site') ||
+        locStr.toLowerCase().includes('field') ||
+        locStr.toLowerCase().includes('gps');
 
       return {
-        name: dept.name,
-        total: deptEmployees.length,
-        present: dPresent,
-        absent: dAbsent,
-        leave: dLeave,
-        gps: dGps,
-        attendanceRate: Math.round((dPresent / dTotal) * 100)
-      };
-    });
-
-    // Recent check-ins populated with employee info
-    const rawRecentCheckins = await Attendance.find({ status: { $in: ['Present', 'Late'] } })
-      .sort({ createdAt: -1 })
-      .limit(6)
-      .lean();
-
-    const recentCheckins = rawRecentCheckins.map((c) => {
-      const emp = allEmployeesList.find(e => e.employeeId === c.employeeId);
-      const empName = emp ? `${emp.firstName} ${emp.lastName}` : c.employeeId;
-      const locStr = getLocationStr(c.punchInLocation);
-      const isGps = locStr.toLowerCase().includes('site') || locStr.toLowerCase().includes('field');
-
-      return {
-        id: c._id.toString(),
+        id: String(c._id),
         name: empName,
-        time: c.punchInTime || '09:00 AM',
-        type: isGps ? 'GPS' : 'Biometric',
-        status: c.status === 'Present' ? 'On Time' : 'Late',
-        location: locStr || 'Main Office'
+        time: latestSession?.checkInTime || c.punchInTime || '—',
+        type: isGps ? 'GPS' : 'Web/App',
+        status: c.isLate || c.status === 'Late' ? 'Late' : 'On Time',
+        location: locStr || 'Office',
+        sessionsCount: sessions.length || 1,
       };
     });
-
-    // Pending Leaves & Reimbursements
-    const pendingLeaveCount = await Leave.countDocuments({ status: 'Pending' });
-    const pendingReimbursementCount = await Reimbursement.countDocuments({ status: 'Pending' });
 
     return res.status(200).json({
       success: true,
       data: {
-        totalEmployees: totalEmployees || 18,
-        activeEmployees: activeEmployees || 18,
-        presentToday: presentCount + lateCount || 14,
-        absentToday: absentCount || 1,
-        lateArrivals: lateCount || 3,
-        outdoorDuty: outdoorDutyCount || 3,
-        onLeave: onLeaveCount || 1,
-        newJoinees: newJoinees || 4,
-        exitsCount: inactiveEmployees || 0,
+        totalEmployees: totalStaff,
+        activeEmployees: totalStaff,
+        presentToday: totalPresentToday,
+        absentToday: absentCount,
+        lateArrivals: lateCount,
+        outdoorDuty: outdoorDutyCount,
+        onLeave: onLeaveCount,
+        newJoinees: newJoineesCount,
+        exitsCount: inactiveUsersCount,
         pendingLeaveCount,
         pendingReimbursementCount,
         period: String(period),
@@ -1284,14 +1328,109 @@ export const getHRDashboardOverview = async (req: Request, res: Response, next: 
         departmentInsights,
         recentCheckins,
         attendanceDistribution: [
-          { label: 'Present', value: presentCount || 12, color: '#94cb3d' },
-          { label: 'Late', value: lateCount || 3, color: '#f59e0b' },
-          { label: 'Absent', value: absentCount || 1, color: '#ef4444' },
-          { label: 'On Leave', value: onLeaveCount || 1, color: '#3b82f6' },
-          { label: 'Outdoor', value: outdoorDutyCount || 3, color: '#8b5cf6' },
-        ]
+          { label: 'Present', value: presentCount, color: '#94cb3d' },
+          { label: 'Late', value: lateCount, color: '#f59e0b' },
+          { label: 'Absent', value: absentCount, color: '#ef4444' },
+          { label: 'On Leave', value: onLeaveCount, color: '#3b82f6' },
+          { label: 'Outdoor', value: outdoorDutyCount, color: '#8b5cf6' },
+        ],
       },
-      message: 'HR Dashboard overview retrieved successfully'
+      message: 'HR Dashboard overview retrieved successfully',
+    });
+  } catch (error: any) {
+    next(error);
+  }
+};
+
+const DEFAULT_NOTIFICATION_PREFERENCES = {
+  emailNotifications: true,
+  attendanceReminders: true,
+  leaveUpdates: true,
+  payslipAlerts: true,
+};
+
+// GET /api/v1/users/:id/notification-preferences
+export const getNotificationPreferences = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<any> => {
+  try {
+    const targetId = req.params.id || (req as any).userId;
+    if (!targetId) {
+      throw new AppError('User ID is required', 400, 'MISSING_USER_ID');
+    }
+
+    const user = await User.findById(targetId).select('notificationPreferences').lean();
+    if (!user) {
+      throw new AppError('User not found', 404, 'USER_NOT_FOUND');
+    }
+
+    const prefs = {
+      ...DEFAULT_NOTIFICATION_PREFERENCES,
+      ...(user.notificationPreferences || {}),
+    };
+
+    return res.status(200).json({
+      success: true,
+      data: prefs,
+    });
+  } catch (error: any) {
+    next(error);
+  }
+};
+
+// PUT /api/v1/users/:id/notification-preferences
+export const updateNotificationPreferences = async (
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<any> => {
+  try {
+    const targetId = req.params.id || (req as any).userId;
+    if (!targetId) {
+      throw new AppError('User ID is required', 400, 'MISSING_USER_ID');
+    }
+
+    const bodyPrefs = req.body?.notificationPreferences || req.body || {};
+    const existing = await User.findById(targetId).select('notificationPreferences').lean();
+    if (!existing) {
+      throw new AppError('User not found', 404, 'USER_NOT_FOUND');
+    }
+
+    const current = {
+      ...DEFAULT_NOTIFICATION_PREFERENCES,
+      ...(existing.notificationPreferences || {}),
+    };
+
+    const updatedPrefs = {
+      emailNotifications:
+        typeof bodyPrefs.emailNotifications === 'boolean'
+          ? bodyPrefs.emailNotifications
+          : current.emailNotifications,
+      attendanceReminders:
+        typeof bodyPrefs.attendanceReminders === 'boolean'
+          ? bodyPrefs.attendanceReminders
+          : current.attendanceReminders,
+      leaveUpdates:
+        typeof bodyPrefs.leaveUpdates === 'boolean'
+          ? bodyPrefs.leaveUpdates
+          : current.leaveUpdates,
+      payslipAlerts:
+        typeof bodyPrefs.payslipAlerts === 'boolean'
+          ? bodyPrefs.payslipAlerts
+          : current.payslipAlerts,
+    };
+
+    await User.updateOne(
+      { _id: targetId },
+      { $set: { notificationPreferences: updatedPrefs } }
+    );
+
+    return res.status(200).json({
+      success: true,
+      data: updatedPrefs,
+      message: 'Notification preferences updated successfully',
     });
   } catch (error: any) {
     next(error);

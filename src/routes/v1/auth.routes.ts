@@ -8,7 +8,9 @@ import {
   verifyEmailOTP,
   resetPassword,
   resendOTP,
+  changePassword,
 } from '../../controllers/auth/auth.controller';
+import { authMiddleware } from '../../middleware/auth.middleware';
 
 const router = Router();
 
@@ -22,5 +24,6 @@ router.post('/verify-email', verifyEmailOTP);
 router.post('/forgot-password', resetPassword);
 router.post('/reset-password', resetPassword);
 router.post('/resend-otp', resendOTP);
+router.post('/change-password', authMiddleware, changePassword);
 
 export default router;
