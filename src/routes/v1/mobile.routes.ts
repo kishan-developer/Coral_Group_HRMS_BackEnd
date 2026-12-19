@@ -7,6 +7,7 @@ import {
   verifyLocation,
   getAllowedLocations,
   addAllowedLocation,
+  updateAllowedLocation,
   removeAllowedLocation,
   checkInWithLocation,
   checkOutWithLocation,
@@ -42,6 +43,7 @@ router.get('/devices/:userId', authMiddleware, param('userId').isMongoId(), getR
 router.post('/verify-location', authMiddleware, verifyLocation);
 router.get('/allowed-locations', authMiddleware, getAllowedLocations);
 router.post('/allowed-locations', authMiddleware, addAllowedLocation);
+router.put('/allowed-locations/:id', authMiddleware, param('id').isString(), updateAllowedLocation);
 router.delete('/allowed-locations/:id', authMiddleware, param('id').isString(), removeAllowedLocation);
 router.post('/check-in-with-location', authMiddleware, checkInWithLocation);
 router.post('/check-out-with-location', authMiddleware, checkOutWithLocation);

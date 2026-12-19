@@ -1,23 +1,68 @@
+import fs from 'fs';
+import path from 'path';
 import nodemailer from 'nodemailer';
 
+const LOGO_CID = 'coral-group-logo@coral-group.in';
+
+const resolveLogoPath = (): string | null => {
+  const candidates = [
+    path.resolve(process.cwd(), 'Coral-Group-Logo.png'),
+    path.resolve(__dirname, '../../Coral-Group-Logo.png'),
+    path.resolve(process.cwd(), '../Dashboard/public/logo.png'),
+    path.resolve(process.cwd(), '../FrontEnd/public/logo.png'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+};
+
+const getLogoAttachment = () => {
+  const logoPath = resolveLogoPath();
+  if (!logoPath) return [];
+  return [
+    {
+      filename: 'coral-group-logo.png',
+      path: logoPath,
+      cid: LOGO_CID,
+      contentDisposition: 'inline' as const,
+    },
+  ];
+};
+
 const getTransporter = () => {
+  const host = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
+  const port = parseInt((process.env.SMTP_PORT || '587').trim(), 10);
+  const user = process.env.SMTP_USER?.trim();
+  const pass = process.env.SMTP_PASSWORD?.replace(/\s+/g, '');
+
   console.log('SMTP Config:', {
-    host: process.env.SMTP_HOST,
-    port: process.env.SMTP_PORT,
-    user: process.env.SMTP_USER,
-    hasPassword: !!process.env.SMTP_PASSWORD,
+    host,
+    port,
+    user,
+    hasPassword: !!pass,
   });
 
+  if (!user || !pass) {
+    throw new Error('SMTP_USER and SMTP_PASSWORD must be configured in BackEnd/.env');
+  }
+
   return nodemailer.createTransport({
-    host: process.env.SMTP_HOST || 'smtp.gmail.com',
-    port: parseInt(process.env.SMTP_PORT || '587'),
-    secure: false,
+    host,
+    port,
+    secure: port === 465,
     auth: {
-      user: process.env.SMTP_USER,
-      pass: process.env.SMTP_PASSWORD,
+      user,
+      pass,
     },
+    connectionTimeout: 15000,
+    greetingTimeout: 15000,
+    socketTimeout: 20000,
     tls: {
-      rejectUnauthorized: false,
+      minVersion: 'TLSv1.2',
+      rejectUnauthorized: process.env.NODE_ENV === 'production',
     },
   });
 };
@@ -26,10 +71,8 @@ export const verifySMTPConnection = async (): Promise<boolean> => {
   try {
     const transporter = getTransporter();
     await transporter.verify();
-    // console.log('✅ SMTP Connected Successfully');
     return true;
-  } catch (error) {
-    // console.error('❌ SMTP Connection Failed:', error);
+  } catch {
     return false;
   }
 };
@@ -37,27 +80,53 @@ export const verifySMTPConnection = async (): Promise<boolean> => {
 const stripHtmlToText = (html: string): string => {
   return html
     .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
-    .replace(/<[^>]*>/g, ' ')
-    .replace(/\s+/g, ' ')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|div|h1|h2|h3|h4|li|tr)>/gi, '\n')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&copy;/g, '(c)')
+    .replace(/\n{3,}/g, '\n\n')
     .trim();
 };
 
 export const sendEmail = async (
   to: string,
   subject: string,
-  html: string
+  html: string,
+  customText?: string
 ): Promise<void> => {
   try {
     const transporter = getTransporter();
-    const fromAddress = process.env.SMTP_FROM || process.env.SMTP_USER || 'admin@coral-group.in';
-    const text = stripHtmlToText(html);
+    const host = (process.env.SMTP_HOST || 'smtp.gmail.com').trim().toLowerCase();
+    const smtpUser = process.env.SMTP_USER?.trim() || '';
+    const configuredFrom = process.env.SMTP_FROM?.trim();
+
+    // When sending via Gmail SMTP, From MUST match the authenticated SMTP_USER
+    // so SPF + DKIM alignment passes and the message stays out of Spam.
+    const isGmailSmtp = host.includes('gmail.com');
+    const fromAddress =
+      isGmailSmtp && smtpUser
+        ? smtpUser
+        : configuredFrom || smtpUser || 'admin@coral-group.in';
+
+    const replyToAddress =
+      process.env.SMTP_REPLY_TO?.trim() || configuredFrom || smtpUser || undefined;
+
+    const text = customText || stripHtmlToText(html);
+    const attachments = html.includes(`cid:${LOGO_CID}`) ? getLogoAttachment() : [];
 
     await transporter.sendMail({
       from: `"Coral Group HRMS" <${fromAddress}>`,
+      replyTo: replyToAddress,
       to,
       subject,
       html,
       text,
+      attachments,
+      headers: {
+        'X-Auto-Response-Suppress': 'OOF, AutoReply',
+      },
     });
     console.log(`Email sent to ${to}`);
   } catch (error) {
@@ -67,7 +136,10 @@ export const sendEmail = async (
 };
 
 /**
- * Base Responsive HTML Email Wrapper with Modern Dark Glassmorphism Styling & Logo Header
+ * Clean Light-Theme Responsive Table Email Template
+ * - Inline styles (Gmail/Outlook/Apple Mail safe)
+ * - Embedded CID Coral Group logo (no broken localhost URLs)
+ * - No external @import fonts or spam-trigger styling
  */
 const getBaseEmailTemplate = ({
   title,
@@ -78,261 +150,126 @@ const getBaseEmailTemplate = ({
   preheader?: string;
   contentHtml: string;
 }): string => {
-  const frontendUrl = process.env.FRONTEND_URL || 'https://hrms.dashboard.coral-group.cloud';
-  const logoUrl = `${frontendUrl.trim().replace(/\/+$/, '')}/logo.png`;
   const year = new Date().getFullYear();
+  const hasLogo = Boolean(resolveLogoPath());
 
-  return `
-    <!DOCTYPE html>
-    <html lang="en">
-    <head>
-      <meta charset="utf-8">
-      <meta name="viewport" content="width=device-width, initial-scale=1.0">
-      <title>${title}</title>
-      <style>
-        @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap');
-        body {
-          margin: 0;
-          padding: 0;
-          width: 100% !important;
-          background-color: #0b0f17;
-          font-family: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-          -webkit-font-smoothing: antialiased;
-        }
-        .preheader {
-          display: none !important;
-          max-height: 0;
-          overflow: hidden;
-          font-size: 1px;
-          line-height: 1px;
-          color: #0b0f17;
-          opacity: 0;
-        }
-        .wrapper {
-          width: 100%;
-          background-color: #0b0f17;
-          padding: 40px 15px;
-          box-sizing: border-box;
-        }
-        .main-card {
-          max-width: 600px;
-          margin: 0 auto;
-          background: #141b2d;
-          border: 1px solid #222f47;
-          border-radius: 20px;
-          overflow: hidden;
-          box-shadow: 0 20px 40px rgba(0, 0, 0, 0.5);
-        }
-        .header-bar {
-          background: linear-gradient(135deg, #182238 0%, #0f172a 100%);
-          padding: 32px 36px 28px 36px;
-          border-bottom: 1px solid #222f47;
-          text-align: center;
-        }
-        .logo-box {
-          display: inline-flex;
-          align-items: center;
-          justify-content: center;
-          background: #ffffff;
-          padding: 8px 16px;
-          border-radius: 12px;
-          margin-bottom: 14px;
-          box-shadow: 0 4px 12px rgba(0,0,0,0.2);
-        }
-        .logo-img {
-          height: 36px;
-          width: auto;
-          object-fit: contain;
-          display: block;
-        }
-        .brand-title {
-          color: #ffffff;
-          font-size: 22px;
-          font-weight: 800;
-          letter-spacing: 0.5px;
-          margin: 0;
-        }
-        .brand-subtitle {
-          color: #94cb3d;
-          font-size: 12px;
-          font-weight: 700;
-          letter-spacing: 2px;
-          text-transform: uppercase;
-          margin: 4px 0 0 0;
-        }
-        .content-body {
-          padding: 36px;
-          color: #cbd5e1;
-          font-size: 15px;
-          line-height: 1.6;
-        }
-        .headline {
-          color: #f8fafc;
-          font-size: 20px;
-          font-weight: 700;
-          margin: 0 0 16px 0;
-        }
-        .otp-box {
-          background: linear-gradient(135deg, rgba(148, 203, 61, 0.12) 0%, rgba(148, 203, 61, 0.04) 100%);
-          border: 2px dashed #94cb3d;
-          border-radius: 16px;
-          padding: 28px 20px;
-          margin: 28px 0;
-          text-align: center;
-        }
-        .otp-tag {
-          font-size: 11px;
-          font-weight: 800;
-          letter-spacing: 2.5px;
-          text-transform: uppercase;
-          color: #94cb3d;
-          margin-bottom: 8px;
-        }
-        .otp-number {
-          font-family: 'Courier New', Courier, monospace;
-          font-size: 42px;
-          font-weight: 800;
-          letter-spacing: 12px;
-          color: #ffffff;
-          margin: 10px 0;
-          text-shadow: 0 0 12px rgba(148, 203, 61, 0.4);
-        }
-        .otp-timer {
-          display: inline-block;
-          font-size: 12px;
-          font-weight: 600;
-          color: #e2e8f0;
-          background: rgba(255, 255, 255, 0.08);
-          padding: 4px 14px;
-          border-radius: 20px;
-          margin-top: 6px;
-        }
-        .info-card {
-          background-color: #1e293b;
-          border-left: 4px solid #38bdf8;
-          border-radius: 10px;
-          padding: 18px 20px;
-          margin: 24px 0;
-        }
-        .info-card h4 {
-          margin: 0 0 8px 0;
-          color: #38bdf8;
-          font-size: 14px;
-          font-weight: 700;
-        }
-        .info-card ul {
-          margin: 0;
-          padding-left: 18px;
-          color: #94a3b8;
-          font-size: 13px;
-        }
-        .info-card li {
-          margin-bottom: 6px;
-        }
-        .info-card li:last-child {
-          margin-bottom: 0;
-        }
-        .warning-card {
-          background-color: rgba(239, 68, 68, 0.1);
-          border: 1px solid rgba(239, 68, 68, 0.3);
-          border-radius: 10px;
-          padding: 16px 20px;
-          margin: 24px 0;
-          color: #fca5a5;
-          font-size: 13px;
-        }
-        .warning-card strong {
-          color: #ef4444;
-        }
-        .badge-status {
-          display: inline-block;
-          padding: 6px 16px;
-          border-radius: 20px;
-          font-size: 13px;
-          font-weight: 700;
-          text-transform: uppercase;
-          letter-spacing: 1px;
-        }
-        .footer {
-          background-color: #0f172a;
-          padding: 24px 36px;
-          border-top: 1px solid #1e293b;
-          text-align: center;
-          color: #64748b;
-          font-size: 12px;
-          line-height: 1.5;
-        }
-        .footer a {
-          color: #94cb3d;
-          text-decoration: none;
-        }
-      </style>
-    </head>
-    <body>
-      ${preheader ? `<div class="preheader">${preheader}</div>` : ''}
-      <div class="wrapper">
-        <div class="main-card">
-          <!-- Header Bar with Logo -->
-          <div class="header-bar">
-            <div class="logo-box">
-              <img src="${logoUrl}" alt="Coral Group Logo" class="logo-img" />
-            </div>
-            <h1 class="brand-title">CORAL GROUP</h1>
-            <div class="brand-subtitle">Human Resource Management Portal</div>
-          </div>
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light" />
+  <meta name="supported-color-schemes" content="light" />
+  <title>${title}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#18181b;-webkit-font-smoothing:antialiased;">
+  ${
+    preheader
+      ? `<div style="display:none;max-height:0;overflow:hidden;opacity:0;font-size:1px;line-height:1px;color:#f4f4f5;">${preheader}</div>`
+      : ''
+  }
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#f4f4f5;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:580px;background-color:#ffffff;border:1px solid #e4e4e7;border-radius:4px;overflow:hidden;">
+          <!-- Top Brand Accent Bar -->
+          <tr>
+            <td style="height:4px;background-color:#94cb3d;font-size:0;line-height:0;">&nbsp;</td>
+          </tr>
 
-          <!-- Body Content -->
-          <div class="content-body">
-            ${contentHtml}
-          </div>
+          <!-- Header with Logo -->
+          <tr>
+            <td style="padding:28px 32px 22px 32px;border-bottom:1px solid #f4f4f5;background-color:#ffffff;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
+                <tr>
+                  <td align="left" valign="middle">
+                    ${
+                      hasLogo
+                        ? `<img src="cid:${LOGO_CID}" alt="Coral Group" height="40" style="display:block;height:40px;width:auto;border:0;" />`
+                        : `<span style="font-size:20px;font-weight:700;color:#18181b;letter-spacing:-0.3px;">CORAL GROUP</span>`
+                    }
+                  </td>
+                  <td align="right" valign="middle">
+                    <span style="display:inline-block;padding:4px 10px;background-color:#f4fce7;border:1px solid #d9f2b0;border-radius:4px;font-size:11px;font-weight:600;color:#4d7c0f;letter-spacing:0.4px;text-transform:uppercase;">
+                      HRMS Portal
+                    </span>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- Main Body -->
+          <tr>
+            <td style="padding:32px;background-color:#ffffff;color:#27272a;font-size:14px;line-height:1.65;">
+              ${contentHtml}
+            </td>
+          </tr>
 
           <!-- Footer -->
-          <div class="footer">
-            <p>Sent securely by <strong>Coral Group HRMS Engine</strong>.</p>
-            <p>© ${year} Coral Group. All rights reserved.</p>
-            <p style="margin-top: 10px; font-size: 11px; color: #475569;">
-              This is an automated operational email. Please do not reply directly.
-            </p>
-          </div>
-        </div>
-      </div>
-    </body>
-    </html>
-  `;
+          <tr>
+            <td style="padding:20px 32px;background-color:#fafafa;border-top:1px solid #e4e4e7;text-align:center;color:#71717a;font-size:12px;line-height:1.6;">
+              <p style="margin:0 0 4px 0;color:#52525b;font-weight:600;">Coral Group HRMS</p>
+              <p style="margin:0 0 6px 0;">&copy; ${year} Coral Group. All rights reserved.</p>
+              <p style="margin:0;font-size:11px;color:#a1a1aa;">
+                This is a transactional notification related to your Coral Group HRMS account.
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
 };
 
 export const sendVerificationOTPEmail = async (
   email: string,
   otp: string
 ): Promise<void> => {
-  const subject = '🔐 Verify Your Email - Coral Group HRMS';
-  const preheader = `Your 6-digit verification code is ${otp}. Single Use Only.`;
+  const expiryMinutes = process.env.OTP_EXPIRY_MINUTES || '15';
+  const subject = `Your Coral Group HRMS verification code: ${otp}`;
+  const preheader = `Use verification code ${otp} to verify your Coral Group HRMS email address.`;
 
   const contentHtml = `
-    <h2 class="headline">Verify Your Email</h2>
-    <p>Dear User,</p>
-    <p>Thank you for registering with <strong>Coral Group HRMS</strong>. Please use the following OTP to verify your email address:</p>
+    <h2 style="margin:0 0 12px 0;font-size:20px;font-weight:600;color:#18181b;">Verify your email address</h2>
+    <p style="margin:0 0 16px 0;color:#3f3f46;">Hello,</p>
+    <p style="margin:0 0 20px 0;color:#3f3f46;">
+      Thank you for registering with <strong>Coral Group HRMS</strong>. Enter the 6-digit verification code below to confirm your email address:
+    </p>
 
-    <div class="otp-box">
-      <div class="otp-tag">Official Verification Code</div>
-      <div class="otp-number">${otp}</div>
-      <div class="otp-timer">⏱ Single Use Only • Confidential</div>
-    </div>
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:24px 0;">
+      <tr>
+        <td align="center" style="background-color:#f9fdf2;border:1px solid #d9f2b0;border-radius:4px;padding:22px 16px;">
+          <div style="font-size:11px;font-weight:600;letter-spacing:1.2px;text-transform:uppercase;color:#4d7c0f;margin-bottom:8px;">
+            Verification Code
+          </div>
+          <div style="font-family:'Courier New',Courier,monospace;font-size:34px;font-weight:700;letter-spacing:10px;color:#18181b;margin:4px 0;">
+            ${otp}
+          </div>
+          <div style="font-size:12px;color:#71717a;margin-top:8px;">
+            Valid for ${expiryMinutes} minutes &bull; One-time use
+          </div>
+        </td>
+      </tr>
+    </table>
 
-    <div class="info-card">
-      <h4>🔒 Security Instructions:</h4>
-      <ul>
-        <li>Enter this code in the verification field on the registration portal.</li>
-        <li>Never share this verification code with anyone.</li>
-        <li>This OTP is for single use.</li>
-      </ul>
-    </div>
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:20px 0;background-color:#fafafa;border-left:3px solid #94cb3d;border-radius:2px;">
+      <tr>
+        <td style="padding:14px 16px;font-size:13px;color:#52525b;">
+          <strong style="color:#18181b;">Security reminder:</strong> Never share this code with anyone. Coral Group staff will never ask you for your OTP.
+        </td>
+      </tr>
+    </table>
 
-    <div class="warning-card">
-      If you did not request this verification, please ignore this email.
-    </div>
-
-    <p style="margin-top: 28px;">Best regards,<br><strong style="color: #f8fafc;">Coral Group HRMS Team</strong></p>
+    <p style="margin:20px 0 0 0;font-size:13px;color:#71717a;">
+      If you did not request this email, you can safely ignore it.
+    </p>
+    <p style="margin:20px 0 0 0;color:#3f3f46;">
+      Regards,<br />
+      <strong style="color:#18181b;">Coral Group HRMS Team</strong>
+    </p>
   `;
 
   const html = getBaseEmailTemplate({
@@ -341,60 +278,127 @@ export const sendVerificationOTPEmail = async (
     contentHtml,
   });
 
-  await sendEmail(email, subject, html);
+  const plainText = [
+    'Coral Group HRMS - Verify Your Email',
+    '',
+    'Hello,',
+    '',
+    'Thank you for registering with Coral Group HRMS. Use the 6-digit code below to verify your email address:',
+    '',
+    `Verification Code: ${otp}`,
+    `Valid for ${expiryMinutes} minutes (one-time use).`,
+    '',
+    'If you did not request this email, you can safely ignore it.',
+    '',
+    'Regards,',
+    'Coral Group HRMS Team',
+  ].join('\n');
+
+  await sendEmail(email, subject, html, plainText);
 };
 
 export const sendPasswordResetOTPEmail = async (
   email: string,
   otp: string
 ): Promise<void> => {
-  const subject = '🔑 Password Reset OTP - Coral Group HRMS';
-  const preheader = `Your 6-digit password reset code is ${otp}. Single Use Only.`;
-  const dashboardUrl = process.env.DASHBOARD_URL || process.env.FRONTEND_URL || 'http://localhost:3001';
-  const resetLink = `${dashboardUrl.trim().replace(/\/+$/, '')}/auth/reset-password?email=${encodeURIComponent(email)}`;
+  const expiryMinutes = process.env.OTP_EXPIRY_MINUTES || '15';
+  const subject = `Coral Group HRMS password reset code: ${otp}`;
+  const preheader = `Use code ${otp} to reset your Coral Group HRMS password.`;
+  const dashboardUrl = (
+    process.env.DASHBOARD_URL ||
+    process.env.FRONTEND_URL ||
+    'http://localhost:3001'
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const isPublicHttps = dashboardUrl.startsWith('https://');
+  const resetLink = `${dashboardUrl}/auth/reset-password?email=${encodeURIComponent(email)}&sent=1`;
 
   const contentHtml = `
-    <h2 class="headline">Password Reset Security Verification</h2>
-    <p>We received a request to reset the password for your <strong>Coral Group HRMS</strong> account registered under <strong style="color: #94cb3d;">${email}</strong>.</p>
+    <h2 style="margin:0 0 12px 0;font-size:20px;font-weight:600;color:#18181b;">Reset your password</h2>
+    <p style="margin:0 0 16px 0;color:#3f3f46;">
+      We received a request to reset the password for your <strong>Coral Group HRMS</strong> account (<strong>${email}</strong>).
+    </p>
 
-    <div class="otp-box">
-      <div class="otp-tag">Password Reset OTP</div>
-      <div class="otp-number">${otp}</div>
-      <div class="otp-timer">⏱ Single Use Only • Confidential</div>
-    </div>
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:24px 0;">
+      <tr>
+        <td align="center" style="background-color:#f9fdf2;border:1px solid #d9f2b0;border-radius:4px;padding:22px 16px;">
+          <div style="font-size:11px;font-weight:600;letter-spacing:1.2px;text-transform:uppercase;color:#4d7c0f;margin-bottom:8px;">
+            Password Reset OTP
+          </div>
+          <div style="font-family:'Courier New',Courier,monospace;font-size:34px;font-weight:700;letter-spacing:10px;color:#18181b;margin:4px 0;">
+            ${otp}
+          </div>
+          <div style="font-size:12px;color:#71717a;margin-top:8px;">
+            Expires in ${expiryMinutes} minutes &bull; Single use
+          </div>
+        </td>
+      </tr>
+    </table>
 
-    <div style="text-align: center; margin: 28px 0;">
-      <a href="${resetLink}" target="_blank" style="display: inline-block; background: #94cb3d; color: #0b0f17; font-weight: 800; padding: 14px 32px; border-radius: 12px; text-decoration: none; font-size: 15px; letter-spacing: 0.5px; box-shadow: 0 4px 14px rgba(148, 203, 61, 0.3);">
-        Reset Password Now
-      </a>
-    </div>
+    ${
+      isPublicHttps
+        ? `
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:24px 0;">
+      <tr>
+        <td align="center">
+          <a href="${resetLink}" target="_blank" style="display:inline-block;background-color:#94cb3d;color:#ffffff;font-weight:600;padding:12px 28px;border-radius:4px;text-decoration:none;font-size:14px;">
+            Open Password Reset Page
+          </a>
+        </td>
+      </tr>
+    </table>
+    `
+        : ''
+    }
 
-    <div class="info-card">
-      <h4>📌 Next Steps & Security Protocol:</h4>
-      <ul>
-        <li>Click the button above or navigate to: <a href="${resetLink}" style="color: #38bdf8; word-break: break-all;">${resetLink}</a></li>
-        <li>Enter your 6-digit OTP code <strong>${otp}</strong>.</li>
-        <li>Create a strong new password with uppercase letters, numbers, and symbols.</li>
-        <li>After updating, all existing sessions will be securely signed out.</li>
-      </ul>
-    </div>
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:20px 0;background-color:#fafafa;border-left:3px solid #94cb3d;border-radius:2px;">
+      <tr>
+        <td style="padding:14px 16px;font-size:13px;color:#52525b;">
+          <p style="margin:0 0 6px 0;font-weight:600;color:#18181b;">How to complete your reset:</p>
+          <p style="margin:0;">1. Enter the 6-digit OTP code <strong>${otp}</strong> on the reset password screen.</p>
+          <p style="margin:4px 0 0 0;">2. Choose a strong new password. All previous sessions will be signed out automatically.</p>
+        </td>
+      </tr>
+    </table>
 
-    <div class="warning-card">
-      <strong>⚠️ Security Notice:</strong> If you did not request a password reset, please ignore this email immediately and verify your account settings. Your password remains safe and unchanged.
-    </div>
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:20px 0;background-color:#fef2f2;border:1px solid #fecaca;border-radius:4px;">
+      <tr>
+        <td style="padding:12px 16px;font-size:12px;color:#991b1b;">
+          If you did not request a password reset, you can safely ignore this email. Your password will remain unchanged.
+        </td>
+      </tr>
+    </table>
 
-    <p style="margin-top: 28px;">Best regards,<br><strong style="color: #f8fafc;">Coral Group HRMS Security Engine</strong></p>
+    <p style="margin:20px 0 0 0;color:#3f3f46;">
+      Regards,<br />
+      <strong style="color:#18181b;">Coral Group HRMS Team</strong>
+    </p>
   `;
 
   const html = getBaseEmailTemplate({
-    title: 'Password Reset OTP - Coral Group HRMS',
+    title: 'Reset Your Password - Coral Group HRMS',
     preheader,
     contentHtml,
   });
 
-  await sendEmail(email, subject, html);
-};
+  const plainText = [
+    'Coral Group HRMS - Password Reset',
+    '',
+    `We received a request to reset the password for ${email}.`,
+    '',
+    `Password Reset OTP: ${otp}`,
+    `Expires in ${expiryMinutes} minutes (single use).`,
+    ...(isPublicHttps ? ['', `Reset page: ${resetLink}`] : []),
+    '',
+    'If you did not request a password reset, you can safely ignore this email.',
+    '',
+    'Regards,',
+    'Coral Group HRMS Team',
+  ].join('\n');
 
+  await sendEmail(email, subject, html, plainText);
+};
 
 export const sendLeaveApprovalEmail = async (
   email: string,
@@ -403,43 +407,44 @@ export const sendLeaveApprovalEmail = async (
   status: 'Approved' | 'Rejected',
   reason?: string
 ): Promise<void> => {
-  const subject = `Leave Request ${status} - Coral Group HRMS`;
+  const subject = `Leave request ${status.toLowerCase()} - Coral Group HRMS`;
   const isApproved = status === 'Approved';
-  const statusColor = isApproved ? '#22c55e' : '#ef4444';
-  const statusBg = isApproved ? 'rgba(34, 197, 94, 0.15)' : 'rgba(239, 68, 68, 0.15)';
-  const statusBorder = isApproved ? '#22c55e' : '#ef4444';
+  const badgeBg = isApproved ? '#f0fdf4' : '#fef2f2';
+  const badgeBorder = isApproved ? '#bbf7d0' : '#fecaca';
+  const badgeColor = isApproved ? '#166534' : '#991b1b';
 
   const contentHtml = `
-    <h2 class="headline">Leave Request Status Update</h2>
-    <p>Dear <strong>${employeeName}</strong>,</p>
-    <p>Your leave request has been reviewed by management. Here are the details:</p>
+    <h2 style="margin:0 0 12px 0;font-size:20px;font-weight:600;color:#18181b;">Leave request update</h2>
+    <p style="margin:0 0 12px 0;color:#3f3f46;">Dear <strong>${employeeName}</strong>,</p>
+    <p style="margin:0 0 20px 0;color:#3f3f46;">Your leave request has been reviewed. Here is the summary:</p>
 
-    <div style="text-align: center; margin: 24px 0;">
-      <span class="badge-status" style="background-color: ${statusBg}; color: ${statusColor}; border: 1px solid ${statusBorder};">
-        ${status.toUpperCase()}
-      </span>
-    </div>
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:18px 0;background-color:#fafafa;border:1px solid #e4e4e7;border-radius:4px;">
+      <tr>
+        <td style="padding:16px 20px;font-size:13px;color:#3f3f46;">
+          <p style="margin:0 0 8px 0;"><strong>Leave Type:</strong> ${leaveType}</p>
+          <p style="margin:0;">
+            <strong>Status:</strong>
+            <span style="display:inline-block;margin-left:6px;padding:3px 10px;background-color:${badgeBg};border:1px solid ${badgeBorder};border-radius:4px;color:${badgeColor};font-size:12px;font-weight:600;">
+              ${status}
+            </span>
+          </p>
+          ${reason ? `<p style="margin:10px 0 0 0;"><strong>Remarks:</strong> ${reason}</p>` : ''}
+        </td>
+      </tr>
+    </table>
 
-    <div class="info-card" style="border-left-color: ${statusColor};">
-      <h4 style="color: ${statusColor};">Request Summary:</h4>
-      <ul>
-        <li><strong>Leave Type:</strong> ${leaveType}</li>
-        <li><strong>Status:</strong> ${status}</li>
-      </ul>
-    </div>
-
-    ${reason ? `
-    <div class="warning-card" style="background: #1e293b; border-color: #334155; color: #cbd5e1;">
-      <strong style="color: #94cb3d;">Manager Remarks:</strong> ${reason}
-    </div>
-    ` : ''}
-
-    <p style="margin-top: 24px;">If you have any questions, please contact the HR department or view your leave balance on the portal.</p>
-    <p style="margin-top: 20px;">Best regards,<br><strong style="color: #f8fafc;">Coral Group HR Team</strong></p>
+    <p style="margin:20px 0 0 0;color:#52525b;font-size:13px;">
+      You can check your updated leave balance anytime in the Coral Group HRMS portal.
+    </p>
+    <p style="margin:20px 0 0 0;color:#3f3f46;">
+      Regards,<br />
+      <strong style="color:#18181b;">Coral Group HR Team</strong>
+    </p>
   `;
 
   const html = getBaseEmailTemplate({
     title: `Leave Request ${status} - Coral Group HRMS`,
+    preheader: `Your ${leaveType} request has been ${status.toLowerCase()}.`,
     contentHtml,
   });
 
@@ -453,29 +458,38 @@ export const sendLeaveRequestEmail = async (
   fromDate: string,
   toDate: string
 ): Promise<void> => {
-  const subject = `📋 New Leave Request - ${employeeName} - Coral Group HRMS`;
+  const subject = `New leave request from ${employeeName} - Coral Group HRMS`;
 
   const contentHtml = `
-    <h2 class="headline">Action Required: New Leave Request</h2>
-    <p>Dear Manager,</p>
-    <p><strong>${employeeName}</strong> has submitted a new leave request requiring your review and approval.</p>
+    <h2 style="margin:0 0 12px 0;font-size:20px;font-weight:600;color:#18181b;">New leave request pending review</h2>
+    <p style="margin:0 0 12px 0;color:#3f3f46;">Dear Manager,</p>
+    <p style="margin:0 0 20px 0;color:#3f3f46;">
+      <strong>${employeeName}</strong> has submitted a new leave request for your review.
+    </p>
 
-    <div class="info-card">
-      <h4>Application Details:</h4>
-      <ul>
-        <li><strong>Employee:</strong> ${employeeName}</li>
-        <li><strong>Leave Type:</strong> ${leaveType}</li>
-        <li><strong>From Date:</strong> ${fromDate}</li>
-        <li><strong>To Date:</strong> ${toDate}</li>
-      </ul>
-    </div>
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:18px 0;background-color:#fafafa;border:1px solid #e4e4e7;border-left:3px solid #94cb3d;border-radius:4px;">
+      <tr>
+        <td style="padding:16px 20px;font-size:13px;color:#3f3f46;">
+          <p style="margin:0 0 6px 0;"><strong>Employee:</strong> ${employeeName}</p>
+          <p style="margin:0 0 6px 0;"><strong>Leave Type:</strong> ${leaveType}</p>
+          <p style="margin:0 0 6px 0;"><strong>From Date:</strong> ${fromDate}</p>
+          <p style="margin:0;"><strong>To Date:</strong> ${toDate}</p>
+        </td>
+      </tr>
+    </table>
 
-    <p style="margin-top: 24px;">Please log in to the HRMS Manager Dashboard to review and approve or reject this request.</p>
-    <p style="margin-top: 20px;">Best regards,<br><strong style="color: #f8fafc;">Coral Group HR System</strong></p>
+    <p style="margin:20px 0 0 0;color:#52525b;font-size:13px;">
+      Please sign in to the Coral Group HRMS dashboard to approve or reject this request.
+    </p>
+    <p style="margin:20px 0 0 0;color:#3f3f46;">
+      Regards,<br />
+      <strong style="color:#18181b;">Coral Group HRMS Team</strong>
+    </p>
   `;
 
   const html = getBaseEmailTemplate({
     title: 'New Leave Request - Coral Group HRMS',
+    preheader: `${employeeName} requested ${leaveType} (${fromDate} to ${toDate}).`,
     contentHtml,
   });
 
@@ -491,20 +505,29 @@ export const sendGenericEmail = async (
 ): Promise<void> => {
   const recipients = Array.isArray(to) ? to.join(', ') : to;
   const contentHtml = `
-    <h2 class="headline">${heading}</h2>
-    <div style="margin: 20px 0; font-size: 15px; line-height: 1.7; color: #cbd5e1;">
-      ${message.replace(/\n/g, '<br/>')}
+    <h2 style="margin:0 0 14px 0;font-size:20px;font-weight:600;color:#18181b;">${heading}</h2>
+    <div style="margin:0 0 20px 0;font-size:14px;line-height:1.7;color:#3f3f46;">
+      ${message.replace(/\n/g, '<br />')}
     </div>
-    ${actionButton
-      ? `
-    <div style="text-align: center; margin: 30px 0;">
-      <a href="${actionButton.url}" target="_blank" style="display: inline-block; background: #94cb3d; color: #0b0f17; font-weight: 700; padding: 12px 28px; border-radius: 10px; text-decoration: none; font-size: 14px;">
-        ${actionButton.label}
-      </a>
-    </div>
+    ${
+      actionButton
+        ? `
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:24px 0;">
+      <tr>
+        <td align="center">
+          <a href="${actionButton.url}" target="_blank" style="display:inline-block;background-color:#94cb3d;color:#ffffff;font-weight:600;padding:12px 26px;border-radius:4px;text-decoration:none;font-size:14px;">
+            ${actionButton.label}
+          </a>
+        </td>
+      </tr>
+    </table>
     `
-      : ''
+        : ''
     }
+    <p style="margin:20px 0 0 0;color:#3f3f46;">
+      Regards,<br />
+      <strong style="color:#18181b;">Coral Group HRMS Team</strong>
+    </p>
   `;
 
   const html = getBaseEmailTemplate({
@@ -546,33 +569,43 @@ export const sendLoginSuccessEmail = async (
   deviceInfo: string,
   loginTime: string
 ): Promise<void> => {
-  const subject = '🔒 Security Notification: New Login to Coral Group HRMS';
-  const preheader = `A new login to your HRMS account was detected from ${deviceInfo}.`;
+  const subject = 'New sign-in to your Coral Group HRMS account';
+  const preheader = `Sign-in detected from ${deviceInfo} at ${loginTime}.`;
 
   const contentHtml = `
-    <h2 class="headline">New Account Login Detected</h2>
-    <p>Dear <strong>${userName}</strong>,</p>
-    <p>Your <strong>Coral Group HRMS</strong> account was successfully accessed.</p>
+    <h2 style="margin:0 0 12px 0;font-size:20px;font-weight:600;color:#18181b;">New sign-in detected</h2>
+    <p style="margin:0 0 12px 0;color:#3f3f46;">Dear <strong>${userName}</strong>,</p>
+    <p style="margin:0 0 20px 0;color:#3f3f46;">
+      Your <strong>Coral Group HRMS</strong> account was just accessed. Here are the sign-in details:
+    </p>
 
-    <div class="info-card">
-      <h4>💻 Login Event Details:</h4>
-      <ul>
-        <li><strong>User Email:</strong> ${email}</li>
-        <li><strong>Time of Login:</strong> ${loginTime}</li>
-        <li><strong>IP Address:</strong> ${ipAddress}</li>
-        <li><strong>Device / Browser:</strong> ${deviceInfo}</li>
-      </ul>
-    </div>
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:18px 0;background-color:#fafafa;border:1px solid #e4e4e7;border-left:3px solid #94cb3d;border-radius:4px;">
+      <tr>
+        <td style="padding:16px 20px;font-size:13px;color:#3f3f46;">
+          <p style="margin:0 0 6px 0;"><strong>Account:</strong> ${email}</p>
+          <p style="margin:0 0 6px 0;"><strong>Time:</strong> ${loginTime}</p>
+          <p style="margin:0 0 6px 0;"><strong>IP Address:</strong> ${ipAddress}</p>
+          <p style="margin:0;"><strong>Device:</strong> ${deviceInfo}</p>
+        </td>
+      </tr>
+    </table>
 
-    <div class="warning-card">
-      <strong>Didn't log in?</strong> If this was not you, please immediately reset your password or contact the Coral Group Security Team to secure your account.
-    </div>
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:20px 0;background-color:#fef2f2;border:1px solid #fecaca;border-radius:4px;">
+      <tr>
+        <td style="padding:12px 16px;font-size:12px;color:#991b1b;">
+          If this was not you, please reset your password immediately and inform your HR or IT administrator.
+        </td>
+      </tr>
+    </table>
 
-    <p style="margin-top: 24px;">Best regards,<br><strong style="color: #f8fafc;">Coral Group Security Engine</strong></p>
+    <p style="margin:20px 0 0 0;color:#3f3f46;">
+      Regards,<br />
+      <strong style="color:#18181b;">Coral Group HRMS Team</strong>
+    </p>
   `;
 
   const html = getBaseEmailTemplate({
-    title: 'New Account Login Detected - Coral Group HRMS',
+    title: 'New Sign-In - Coral Group HRMS',
     preheader,
     contentHtml,
   });
@@ -584,36 +617,39 @@ export const sendPasswordResetSuccessEmail = async (
   email: string,
   resetTime: string
 ): Promise<void> => {
-  const subject = '✅ Password Changed Successfully - Coral Group HRMS';
-  const preheader = 'Your Coral Group HRMS account password was updated.';
+  const subject = 'Your Coral Group HRMS password has been updated';
+  const preheader = 'Your Coral Group HRMS password was changed successfully.';
 
   const contentHtml = `
-    <h2 class="headline">Password Updated Successfully</h2>
-    <p>This email confirms that the password for your <strong>Coral Group HRMS</strong> account (<strong style="color: #94cb3d;">${email}</strong>) was successfully changed.</p>
+    <h2 style="margin:0 0 12px 0;font-size:20px;font-weight:600;color:#18181b;">Password updated successfully</h2>
+    <p style="margin:0 0 20px 0;color:#3f3f46;">
+      This email confirms that the password for your <strong>Coral Group HRMS</strong> account (<strong>${email}</strong>) has been changed.
+    </p>
 
-    <div class="info-card">
-      <h4>🔒 Security Audit Details:</h4>
-      <ul>
-        <li><strong>Account Email:</strong> ${email}</li>
-        <li><strong>Changed At:</strong> ${resetTime}</li>
-        <li><strong>Status:</strong> Password Updated & All Previous Sessions Terminated</li>
-      </ul>
-    </div>
+    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:18px 0;background-color:#f0fdf4;border:1px solid #bbf7d0;border-radius:4px;">
+      <tr>
+        <td style="padding:16px 20px;font-size:13px;color:#166534;">
+          <p style="margin:0 0 6px 0;"><strong>Account:</strong> ${email}</p>
+          <p style="margin:0 0 6px 0;"><strong>Updated At:</strong> ${resetTime}</p>
+          <p style="margin:0;"><strong>Security Action:</strong> All previous active sessions were signed out.</p>
+        </td>
+      </tr>
+    </table>
 
-    <div class="warning-card">
-      <strong>Did not make this change?</strong> If you did not update your password, your account may be compromised. Please contact HR support immediately.
-    </div>
-
-    <p style="margin-top: 24px;">Best regards,<br><strong style="color: #f8fafc;">Coral Group Security Team</strong></p>
+    <p style="margin:20px 0 0 0;font-size:13px;color:#52525b;">
+      If you did not make this change, please contact HR or IT support immediately.
+    </p>
+    <p style="margin:20px 0 0 0;color:#3f3f46;">
+      Regards,<br />
+      <strong style="color:#18181b;">Coral Group HRMS Team</strong>
+    </p>
   `;
 
   const html = getBaseEmailTemplate({
-    title: 'Password Changed Successfully - Coral Group HRMS',
+    title: 'Password Updated - Coral Group HRMS',
     preheader,
     contentHtml,
   });
 
   await sendEmail(email, subject, html);
 };
-
-

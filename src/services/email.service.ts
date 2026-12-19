@@ -1,22 +1,56 @@
+import fs from 'fs';
+import path from 'path';
 import nodemailer from 'nodemailer';
 
-// Email configuration
-const transporter = nodemailer.createTransport({
-  host: process.env.SMTP_HOST || 'smtp.gmail.com',
-  port: parseInt(process.env.SMTP_PORT || '587'),
-  secure: false,
-  auth: {
-    user: process.env.SMTP_USER,
-    pass: process.env.SMTP_PASSWORD,
-  },
-});
+const LOGO_CID = 'coral-group-logo@coral-group.in';
 
-// Dark background email template with Coral Group branding
+const resolveLogoPath = (): string | null => {
+  const candidates = [
+    path.resolve(process.cwd(), 'Coral-Group-Logo.png'),
+    path.resolve(__dirname, '../../Coral-Group-Logo.png'),
+    path.resolve(process.cwd(), '../Dashboard/public/logo.png'),
+    path.resolve(process.cwd(), '../FrontEnd/public/logo.png'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+};
+
+// Lazy email transporter so dotenv.config() has loaded SMTP env vars first
+const getTransporter = () => {
+  const host = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
+  const port = parseInt((process.env.SMTP_PORT || '587').trim(), 10);
+  const user = process.env.SMTP_USER?.trim();
+  const pass = process.env.SMTP_PASSWORD?.replace(/\s+/g, '');
+
+  return nodemailer.createTransport({
+    host,
+    port,
+    secure: port === 465,
+    auth: {
+      user,
+      pass,
+    },
+    connectionTimeout: 15000,
+    greetingTimeout: 15000,
+    socketTimeout: 20000,
+    tls: {
+      minVersion: 'TLSv1.2',
+      rejectUnauthorized: process.env.NODE_ENV === 'production',
+    },
+  });
+};
+
+// Light-theme responsive table email template with Coral Group branding & CID logo
 const generateAttendanceReportEmail = (
   recipientName: string,
   employeeId: string,
   attendanceData: any[],
-  reportPeriod: { startDate: Date; endDate: Date }
+  reportPeriod: { startDate: Date; endDate: Date },
+  hasLogo: boolean
 ) => {
   const presentCount = attendanceData.filter((r) => r.status === 'Present').length;
   const lateCount = attendanceData.filter((r) => r.status === 'Late').length;
@@ -34,259 +68,170 @@ const generateAttendanceReportEmail = (
     day: 'numeric',
   });
 
-  return `
-    <!DOCTYPE html>
-    <html>
-    <head>
-      <meta charset="utf-8">
-      <meta name="viewport" content="width=device-width, initial-scale=1.0">
-      <title>Attendance Report - Coral Group</title>
-      <style>
-        body {
-          margin: 0;
-          padding: 0;
-          font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-          background-color: #0f0f0f;
-        }
-        .email-container {
-          max-width: 600px;
-          margin: 0 auto;
-          background-color: #1a1a1a;
-        }
-        .header {
-          background: linear-gradient(135deg, #94cb3d 0%, #7ab32e 100%);
-          padding: 40px 30px;
-          text-align: center;
-        }
-        .header h1 {
-          color: #ffffff;
-          margin: 0;
-          font-size: 28px;
-          font-weight: 700;
-          letter-spacing: 1px;
-        }
-        .header p {
-          color: #ffffff;
-          margin: 10px 0 0 0;
-          font-size: 14px;
-          opacity: 0.9;
-        }
-        .content {
-          padding: 40px 30px;
-          color: #e0e0e0;
-        }
-        .greeting {
-          font-size: 18px;
-          margin-bottom: 20px;
-        }
-        .report-info {
-          background-color: #2a2a2a;
-          border-left: 4px solid #94cb3d;
-          padding: 20px;
-          margin: 25px 0;
-          border-radius: 4px;
-        }
-        .report-info p {
-          margin: 8px 0;
-          font-size: 14px;
-        }
-        .report-info strong {
-          color: #94cb3d;
-        }
-        .stats-grid {
-          display: grid;
-          grid-template-columns: repeat(2, 1fr);
-          gap: 15px;
-          margin: 25px 0;
-        }
-        .stat-card {
-          background-color: #2a2a2a;
-          padding: 25px;
-          border-radius: 8px;
-          text-align: center;
-          border: 1px solid #3a3a3a;
-        }
-        .stat-card .number {
-          font-size: 36px;
-          font-weight: 700;
-          margin-bottom: 8px;
-        }
-        .stat-card .label {
-          font-size: 12px;
-          text-transform: uppercase;
-          letter-spacing: 1px;
-          opacity: 0.7;
-        }
-        .stat-card.present .number {
-          color: #4CAF50;
-        }
-        .stat-card.late .number {
-          color: #FF9800;
-        }
-        .stat-card.absent .number {
-          color: #F44336;
-        }
-        .stat-card.leave .number {
-          color: #2196F3;
-        }
-        .table-section {
-          margin: 30px 0;
-        }
-        .table-section h3 {
-          color: #94cb3d;
-          margin-bottom: 20px;
-          font-size: 18px;
-          font-weight: 600;
-        }
-        table {
-          width: 100%;
-          border-collapse: collapse;
-          background-color: #2a2a2a;
-          border-radius: 8px;
-          overflow: hidden;
-        }
-        th {
-          background-color: #3a3a3a;
-          color: #94cb3d;
-          padding: 15px;
-          text-align: left;
-          font-size: 12px;
-          text-transform: uppercase;
-          letter-spacing: 0.5px;
-          font-weight: 600;
-        }
-        td {
-          padding: 15px;
-          border-bottom: 1px solid #3a3a3a;
-          font-size: 13px;
-        }
-        tr:last-child td {
-          border-bottom: none;
-        }
-        tr:hover td {
-          background-color: #3a3a3a;
-        }
-        .footer {
-          background-color: #0f0f0f;
-          padding: 25px;
-          text-align: center;
-          color: #888;
-          font-size: 12px;
-          border-top: 1px solid #2a2a2a;
-        }
-        .footer p {
-          margin: 8px 0;
-        }
-        .status-badge {
-          display: inline-block;
-          padding: 6px 14px;
-          border-radius: 20px;
-          font-size: 11px;
-          font-weight: 600;
-        }
-        .status-present {
-          background-color: rgba(76, 175, 80, 0.2);
-          color: #4CAF50;
-        }
-        .status-late {
-          background-color: rgba(255, 152, 0, 0.2);
-          color: #FF9800;
-        }
-        .status-absent {
-          background-color: rgba(244, 67, 54, 0.2);
-          color: #F44336;
-        }
-        .status-leave {
-          background-color: rgba(33, 150, 243, 0.2);
-          color: #2196F3;
-        }
-      </style>
-    </head>
-    <body>
-      <div class="email-container">
-        <div class="header">
-          <h1>CORAL GROUP</h1>
-          <p>Human Resource Management System</p>
-        </div>
-        
-        <div class="content">
-          <p class="greeting">Dear ${recipientName},</p>
-          
-          <p>Please find attached the attendance report for <strong>Employee ID: ${employeeId}</strong> for the period from <strong>${startDate}</strong> to <strong>${endDate}</strong>.</p>
-          
-          <div class="report-info">
-            <p><strong>Employee ID:</strong> ${employeeId}</p>
-            <p><strong>Report Period:</strong> ${startDate} - ${endDate}</p>
-            <p><strong>Total Records:</strong> ${attendanceData.length}</p>
-          </div>
-          
-          <div class="stats-grid">
-            <div class="stat-card present">
-              <div class="number">${presentCount}</div>
-              <div class="label">Present</div>
-            </div>
-            <div class="stat-card late">
-              <div class="number">${lateCount}</div>
-              <div class="label">Late</div>
-            </div>
-            <div class="stat-card absent">
-              <div class="number">${absentCount}</div>
-              <div class="label">Absent</div>
-            </div>
-            <div class="stat-card leave">
-              <div class="number">${leaveCount}</div>
-              <div class="label">Leave</div>
-            </div>
-          </div>
-          
-          <div class="table-section">
-            <h3>Attendance Details</h3>
-            <table>
-              <thead>
+  const rowsHtml = attendanceData
+    .map((record) => {
+      const dateStr = new Date(record.date).toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      });
+      const checkIn = record.punchInTime
+        ? new Date(record.punchInTime).toLocaleTimeString('en-US', {
+            hour: '2-digit',
+            minute: '2-digit',
+          })
+        : '-';
+      const checkOut = record.punchOutTime
+        ? new Date(record.punchOutTime).toLocaleTimeString('en-US', {
+            hour: '2-digit',
+            minute: '2-digit',
+          })
+        : '-';
+      const hours = record.totalHours ? `${Number(record.totalHours).toFixed(2)}h` : '-';
+      const status = record.status || 'Absent';
+      const statusColors: Record<string, { bg: string; fg: string; border: string }> = {
+        Present: { bg: '#f0fdf4', fg: '#166534', border: '#bbf7d0' },
+        Late: { bg: '#fffbeb', fg: '#92400e', border: '#fde68a' },
+        Absent: { bg: '#fef2f2', fg: '#991b1b', border: '#fecaca' },
+        Leave: { bg: '#eff6ff', fg: '#1e40af', border: '#bfdbfe' },
+      };
+      const sc = statusColors[status] || statusColors.Absent;
+
+      return `
+        <tr>
+          <td style="padding:10px 12px;border-bottom:1px solid #f4f4f5;font-size:12px;color:#27272a;">${dateStr}</td>
+          <td style="padding:10px 12px;border-bottom:1px solid #f4f4f5;font-size:12px;color:#52525b;">${checkIn}</td>
+          <td style="padding:10px 12px;border-bottom:1px solid #f4f4f5;font-size:12px;color:#52525b;">${checkOut}</td>
+          <td style="padding:10px 12px;border-bottom:1px solid #f4f4f5;font-size:12px;color:#52525b;">${hours}</td>
+          <td style="padding:10px 12px;border-bottom:1px solid #f4f4f5;font-size:12px;">
+            <span style="display:inline-block;padding:2px 8px;border-radius:4px;background-color:${sc.bg};border:1px solid ${sc.border};color:${sc.fg};font-size:11px;font-weight:600;">
+              ${status}
+            </span>
+          </td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light" />
+  <title>Attendance Report - Coral Group HRMS</title>
+</head>
+<body style="margin:0;padding:0;background-color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#18181b;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#f4f4f5;padding:32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:620px;background-color:#ffffff;border:1px solid #e4e4e7;border-radius:4px;overflow:hidden;">
+          <tr>
+            <td style="height:4px;background-color:#94cb3d;font-size:0;line-height:0;">&nbsp;</td>
+          </tr>
+          <tr>
+            <td style="padding:24px 32px;border-bottom:1px solid #f4f4f5;background-color:#ffffff;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
                 <tr>
-                  <th>Date</th>
-                  <th>Check In</th>
-                  <th>Check Out</th>
-                  <th>Status</th>
+                  <td align="left" valign="middle">
+                    ${
+                      hasLogo
+                        ? `<img src="cid:${LOGO_CID}" alt="Coral Group" height="38" style="display:block;height:38px;width:auto;border:0;" />`
+                        : `<span style="font-size:20px;font-weight:700;color:#18181b;">CORAL GROUP</span>`
+                    }
+                  </td>
+                  <td align="right" valign="middle">
+                    <span style="display:inline-block;padding:4px 10px;background-color:#f4fce7;border:1px solid #d9f2b0;border-radius:4px;font-size:11px;font-weight:600;color:#4d7c0f;text-transform:uppercase;">
+                      Attendance Report
+                    </span>
+                  </td>
                 </tr>
-              </thead>
-              <tbody>
-                ${attendanceData.slice(0, 10).map((record) => `
-                  <tr>
-                    <td>${new Date(record.date).toLocaleDateString('en-US', {
-                      month: 'short',
-                      day: 'numeric',
-                      year: 'numeric'
-                    })}</td>
-                    <td>${record.punchInTime || '--:--'}</td>
-                    <td>${record.punchOutTime || '--:--'}</td>
-                    <td><span class="status-badge status-${record.status.toLowerCase()}">${record.status}</span></td>
+              </table>
+            </td>
+          </tr>
+
+          <tr>
+            <td style="padding:28px 32px;background-color:#ffffff;">
+              <h2 style="margin:0 0 12px 0;font-size:20px;font-weight:600;color:#18181b;">Attendance Summary</h2>
+              <p style="margin:0 0 18px 0;font-size:14px;color:#3f3f46;">
+                Hello <strong>${recipientName}</strong>, here is your attendance report for <strong>${startDate} &ndash; ${endDate}</strong>.
+              </p>
+
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:0 0 20px 0;background-color:#fafafa;border:1px solid #e4e4e7;border-left:3px solid #94cb3d;border-radius:4px;">
+                <tr>
+                  <td style="padding:14px 18px;font-size:13px;color:#3f3f46;">
+                    <p style="margin:0 0 4px 0;"><strong>Employee ID:</strong> ${employeeId}</p>
+                    <p style="margin:0 0 4px 0;"><strong>Period:</strong> ${startDate} to ${endDate}</p>
+                    <p style="margin:0;"><strong>Total Records:</strong> ${attendanceData.length} day(s)</p>
+                  </td>
+                </tr>
+              </table>
+
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="margin:0 0 22px 0;">
+                <tr>
+                  <td width="25%" style="padding:4px;">
+                    <div style="background-color:#f0fdf4;border:1px solid #bbf7d0;border-radius:4px;padding:12px 8px;text-align:center;">
+                      <div style="font-size:22px;font-weight:700;color:#166534;">${presentCount}</div>
+                      <div style="font-size:11px;color:#15803d;text-transform:uppercase;">Present</div>
+                    </div>
+                  </td>
+                  <td width="25%" style="padding:4px;">
+                    <div style="background-color:#fffbeb;border:1px solid #fde68a;border-radius:4px;padding:12px 8px;text-align:center;">
+                      <div style="font-size:22px;font-weight:700;color:#92400e;">${lateCount}</div>
+                      <div style="font-size:11px;color:#b45309;text-transform:uppercase;">Late</div>
+                    </div>
+                  </td>
+                  <td width="25%" style="padding:4px;">
+                    <div style="background-color:#fef2f2;border:1px solid #fecaca;border-radius:4px;padding:12px 8px;text-align:center;">
+                      <div style="font-size:22px;font-weight:700;color:#991b1b;">${absentCount}</div>
+                      <div style="font-size:11px;color:#b91c1c;text-transform:uppercase;">Absent</div>
+                    </div>
+                  </td>
+                  <td width="25%" style="padding:4px;">
+                    <div style="background-color:#eff6ff;border:1px solid #bfdbfe;border-radius:4px;padding:12px 8px;text-align:center;">
+                      <div style="font-size:22px;font-weight:700;color:#1e40af;">${leaveCount}</div>
+                      <div style="font-size:11px;color:#1d4ed8;text-transform:uppercase;">Leave</div>
+                    </div>
+                  </td>
+                </tr>
+              </table>
+
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border:1px solid #e4e4e7;border-radius:4px;border-collapse:collapse;">
+                <thead>
+                  <tr style="background-color:#fafafa;">
+                    <th align="left" style="padding:10px 12px;border-bottom:1px solid #e4e4e7;font-size:11px;text-transform:uppercase;color:#71717a;">Date</th>
+                    <th align="left" style="padding:10px 12px;border-bottom:1px solid #e4e4e7;font-size:11px;text-transform:uppercase;color:#71717a;">Check In</th>
+                    <th align="left" style="padding:10px 12px;border-bottom:1px solid #e4e4e7;font-size:11px;text-transform:uppercase;color:#71717a;">Check Out</th>
+                    <th align="left" style="padding:10px 12px;border-bottom:1px solid #e4e4e7;font-size:11px;text-transform:uppercase;color:#71717a;">Hours</th>
+                    <th align="left" style="padding:10px 12px;border-bottom:1px solid #e4e4e7;font-size:11px;text-transform:uppercase;color:#71717a;">Status</th>
                   </tr>
-                `).join('')}
-                ${attendanceData.length > 10 ? `
-                  <tr>
-                    <td colspan="4" style="text-align: center; color: #888; font-style: italic; padding: 20px;">
-                      ... and ${attendanceData.length - 10} more records. Please see attached PDF for complete details.
-                    </td>
-                  </tr>
-                ` : ''}
-              </tbody>
-            </table>
-          </div>
-          
-          <p style="margin-top: 30px;">If you have any questions or need further assistance, please contact the HR department.</p>
-          
-          <p style="margin-top: 20px;">Best regards,<br><strong>Coral Group HR Team</strong></p>
-        </div>
-        
-        <div class="footer">
-          <p>© ${new Date().getFullYear()} Coral Group. All rights reserved.</p>
-          <p>This is an automated email, please do not reply directly.</p>
-        </div>
-      </div>
-    </body>
-    </html>
-  `;
+                </thead>
+                <tbody>
+                  ${rowsHtml}
+                </tbody>
+              </table>
+
+              <p style="margin:24px 0 0 0;font-size:13px;color:#52525b;">
+                If you notice any discrepancy, please contact the HR department.
+              </p>
+              <p style="margin:16px 0 0 0;font-size:14px;color:#3f3f46;">
+                Regards,<br />
+                <strong style="color:#18181b;">Coral Group HR Team</strong>
+              </p>
+            </td>
+          </tr>
+
+          <tr>
+            <td style="padding:18px 32px;background-color:#fafafa;border-top:1px solid #e4e4e7;text-align:center;color:#71717a;font-size:12px;">
+              &copy; ${new Date().getFullYear()} Coral Group. All rights reserved.
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
 };
 
 export class EmailService {
@@ -298,20 +243,44 @@ export class EmailService {
     reportPeriod: { startDate: Date; endDate: Date }
   ): Promise<boolean> {
     try {
+      const logoPath = resolveLogoPath();
       const htmlContent = generateAttendanceReportEmail(
         recipientName,
         employeeId,
         attendanceData,
-        reportPeriod
+        reportPeriod,
+        Boolean(logoPath)
       );
 
+      const smtpUser = process.env.SMTP_USER?.trim() || '';
+      const host = (process.env.SMTP_HOST || 'smtp.gmail.com').trim().toLowerCase();
+      const fromAddress = host.includes('gmail.com') && smtpUser
+        ? smtpUser
+        : process.env.SMTP_FROM?.trim() || smtpUser;
+
       const mailOptions = {
-        from: process.env.SMTP_USER,
+        from: `"Coral Group HRMS" <${fromAddress}>`,
+        replyTo: process.env.SMTP_REPLY_TO?.trim() || fromAddress,
         to: recipientEmail,
-        subject: `Attendance Report - ${employeeId} - Coral Group`,
+        subject: `Attendance report (${employeeId}) - Coral Group HRMS`,
         html: htmlContent,
+        text: `Attendance Report for ${recipientName} (${employeeId}). Total records: ${attendanceData.length}.`,
+        attachments: logoPath
+          ? [
+              {
+                filename: 'coral-group-logo.png',
+                path: logoPath,
+                cid: LOGO_CID,
+                contentDisposition: 'inline' as const,
+              },
+            ]
+          : [],
+        headers: {
+          'X-Auto-Response-Suppress': 'OOF, AutoReply',
+        },
       };
 
+      const transporter = getTransporter();
       await transporter.sendMail(mailOptions);
       console.log(`Email sent successfully to ${recipientEmail}`);
       return true;
@@ -323,6 +292,7 @@ export class EmailService {
 
   async testConnection(): Promise<boolean> {
     try {
+      const transporter = getTransporter();
       await transporter.verify();
       console.log('SMTP connection verified successfully');
       return true;

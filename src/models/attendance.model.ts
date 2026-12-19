@@ -1,23 +1,45 @@
 import mongoose, { Document, Schema } from 'mongoose';
 
+export interface IGeoPoint {
+  latitude: number;
+  longitude: number;
+  address?: string;
+}
+
+export interface IAttendanceSession {
+  _id?: mongoose.Types.ObjectId;
+  sessionNumber: number;
+  checkInTime: string;
+  checkInTimestamp: Date;
+  checkInSiteId?: string;
+  checkInSiteName?: string;
+  checkInLocation?: IGeoPoint;
+  checkInSelfie?: string;
+  checkOutTime?: string;
+  checkOutTimestamp?: Date;
+  checkOutSiteId?: string;
+  checkOutSiteName?: string;
+  checkOutLocation?: IGeoPoint;
+  checkOutSelfie?: string;
+  durationMinutes?: number;
+  isCrossSite?: boolean;
+  notes?: string;
+}
+
 export interface IAttendance extends Document {
   userId: string;
   employeeId: string;
   date: Date;
   punchInTime?: string;
   punchOutTime?: string;
-  punchInLocation?: {
-    latitude: number;
-    longitude: number;
-    address?: string;
-  };
-  punchOutLocation?: {
-    latitude: number;
-    longitude: number;
-    address?: string;
-  };
+  punchInLocation?: IGeoPoint;
+  punchOutLocation?: IGeoPoint;
   punchInSelfie?: string;
   punchOutSelfie?: string;
+  sessions: IAttendanceSession[];
+  sessionsCount: number;
+  crossSiteCount: number;
+  sitesVisited: string[];
   deviceInfo?: {
     deviceId: string;
     mobileModel: string;
@@ -49,6 +71,37 @@ export interface IAttendance extends Document {
   updatedAt: Date;
 }
 
+const geoPointSchema = new Schema<IGeoPoint>(
+  {
+    latitude: Number,
+    longitude: Number,
+    address: String,
+  },
+  { _id: false }
+);
+
+const attendanceSessionSchema = new Schema<IAttendanceSession>(
+  {
+    sessionNumber: { type: Number, required: true },
+    checkInTime: { type: String, required: true },
+    checkInTimestamp: { type: Date, required: true },
+    checkInSiteId: String,
+    checkInSiteName: String,
+    checkInLocation: geoPointSchema,
+    checkInSelfie: String,
+    checkOutTime: String,
+    checkOutTimestamp: Date,
+    checkOutSiteId: String,
+    checkOutSiteName: String,
+    checkOutLocation: geoPointSchema,
+    checkOutSelfie: String,
+    durationMinutes: { type: Number, default: 0 },
+    isCrossSite: { type: Boolean, default: false },
+    notes: String,
+  },
+  { _id: true }
+);
+
 const attendanceSchema = new Schema<IAttendance>(
   {
     userId: {
@@ -71,21 +124,29 @@ const attendanceSchema = new Schema<IAttendance>(
     punchOutTime: {
       type: String,
     },
-    punchInLocation: {
-      latitude: Number,
-      longitude: Number,
-      address: String,
-    },
-    punchOutLocation: {
-      latitude: Number,
-      longitude: Number,
-      address: String,
-    },
+    punchInLocation: geoPointSchema,
+    punchOutLocation: geoPointSchema,
     punchInSelfie: {
       type: String,
     },
     punchOutSelfie: {
       type: String,
+    },
+    sessions: {
+      type: [attendanceSessionSchema],
+      default: [],
+    },
+    sessionsCount: {
+      type: Number,
+      default: 0,
+    },
+    crossSiteCount: {
+      type: Number,
+      default: 0,
+    },
+    sitesVisited: {
+      type: [String],
+      default: [],
     },
     deviceInfo: {
       deviceId: String,
@@ -117,18 +178,20 @@ const attendanceSchema = new Schema<IAttendance>(
       type: Boolean,
       default: false,
     },
-    breaks: [{
-      startTime: {
-        type: Date,
-        required: true,
+    breaks: [
+      {
+        startTime: {
+          type: Date,
+          required: true,
+        },
+        endTime: {
+          type: Date,
+        },
+        duration: {
+          type: Number,
+        },
       },
-      endTime: {
-        type: Date,
-      },
-      duration: {
-        type: Number,
-      },
-    }],
+    ],
     totalBreakTime: {
       type: Number,
       default: 0,
@@ -139,9 +202,11 @@ const attendanceSchema = new Schema<IAttendance>(
     },
     shiftStartTime: {
       type: String,
+      default: '09:00 AM',
     },
     shiftEndTime: {
       type: String,
+      default: '08:00 PM',
     },
     notes: {
       type: String,

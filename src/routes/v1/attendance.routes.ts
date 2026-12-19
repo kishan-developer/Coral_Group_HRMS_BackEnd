@@ -10,11 +10,12 @@ import {
   getAttendanceStats,
   getLeaveBalance,
   getMonthlyCalendar,
-  getAttendanceSummary,
   getHourlyPunchDistribution,
   getDepartmentAttendance,
   getRecentActivities,
   getWeeklyTrend,
+  getLiveAttendanceOverview,
+  markManualAttendance,
 } from '../../controllers/attendance.controller';
 import { syncAttendance, syncAllDevices } from '../../controllers/biometric.controller';
 import {
@@ -62,8 +63,9 @@ router.get('/my-stats', authMiddleware, getAttendanceStats);
 router.get('/leave-balance', authMiddleware, getLeaveBalance);
 router.get('/calendar', authMiddleware, getMonthlyCalendar);
 
-// HR Manager analytics endpoints
-router.get('/summary', authMiddleware, getAttendanceSummary);
+// HR Manager live dashboard & analytics endpoints
+router.get('/live-overview', authMiddleware, getLiveAttendanceOverview);
+router.post('/mark-manual', authMiddleware, markManualAttendance);
 router.get('/hourly-punch', authMiddleware, getHourlyPunchDistribution);
 router.get('/department-breakdown', authMiddleware, getDepartmentAttendance);
 router.get('/recent-activities', authMiddleware, getRecentActivities);

@@ -66,7 +66,7 @@ export const register = async (req: Request, res: Response, next: NextFunction) 
     }
 
     // Check if user already exists
-    const existingUser = await User.findOne({ email: cleanEmail });
+    const existingUser = await findUserByEmailCaseInsensitive(cleanEmail);
     if (existingUser) {
       console.log(`[BACKEND AUTH] Registration failed: User with email ${cleanEmail} already exists`);
       throw new AppError('User with this email already exists', 400, 'USER_EXISTS');
@@ -104,8 +104,17 @@ export const register = async (req: Request, res: Response, next: NextFunction) 
     });
 
     // Send OTP email
-    await sendVerificationOTPEmail(cleanEmail, otp);
-    console.log(`[BACKEND AUTH] Verification OTP email sent successfully to ${cleanEmail}`);
+    try {
+      await sendVerificationOTPEmail(cleanEmail, otp);
+      console.log(`[BACKEND AUTH] Verification OTP email sent successfully to ${cleanEmail}`);
+    } catch (emailErr: any) {
+      console.error('[BACKEND AUTH] Failed to send verification OTP email:', emailErr?.message || emailErr);
+      throw new AppError(
+        `Failed to send OTP email (${emailErr?.message || 'SMTP error'}). Please check email configuration and try again.`,
+        502,
+        'EMAIL_SEND_FAILED'
+      );
+    }
 
     res.status(200).json({
       success: true,
@@ -154,7 +163,7 @@ export const completeRegistration = async (req: Request, res: Response, next: Ne
     }
 
     // Check if user already exists
-    const existingUser = await User.findOne({ email: cleanEmail });
+    const existingUser = await findUserByEmailCaseInsensitive(cleanEmail);
     if (existingUser) {
       console.log(`[BACKEND AUTH] Registration completion failed: User with email ${cleanEmail} already exists`);
       throw new AppError('User with this email already exists', 400, 'USER_EXISTS');
@@ -262,7 +271,7 @@ export const login = async (req: Request, res: Response, next: NextFunction) => 
     const userAgent = req.headers['user-agent'] || 'unknown';
 
     // Find user
-    const user = await User.findOne({ email: cleanEmail });
+    const user = await findUserByEmailCaseInsensitive(cleanEmail);
     if (!user) {
       console.log(`[BACKEND AUTH] Login failed: User with email ${cleanEmail} not found`);
       await LoginHistory.create({
@@ -548,11 +557,12 @@ export const resetPassword = async (req: Request, res: Response, next: NextFunct
       });
 
       if (!user) {
-        console.log(`[BACKEND AUTH] Reset Password OTP: No user found for ${cleanEmail} (returning masked success)`);
-        return res.status(200).json({
-          success: true,
-          message: 'If an account exists with this email, a reset OTP has been sent.',
-        });
+        console.log(`[BACKEND AUTH] Reset Password OTP: No user found for ${cleanEmail}`);
+        throw new AppError(
+          'No account found with this email address. Please check the email or sign up.',
+          404,
+          'USER_NOT_FOUND'
+        );
       }
 
       // Delete any previous unverified password reset OTPs for this user
@@ -572,12 +582,21 @@ export const resetPassword = async (req: Request, res: Response, next: NextFunct
         expiresAt: new Date(Date.now() + getOtpExpiryMs()),
       });
 
-      await sendPasswordResetOTPEmail(user.email, generatedOtp);
-      console.log(`[BACKEND AUTH] Password Reset OTP email dispatched to ${user.email}`);
+      try {
+        await sendPasswordResetOTPEmail(user.email, generatedOtp);
+        console.log(`[BACKEND AUTH] Password Reset OTP email dispatched to ${user.email}`);
+      } catch (emailErr: any) {
+        console.error('[BACKEND AUTH] Failed to send password reset OTP email:', emailErr?.message || emailErr);
+        throw new AppError(
+          `Failed to send password reset OTP email (${emailErr?.message || 'SMTP error'}). Please try again.`,
+          502,
+          'EMAIL_SEND_FAILED'
+        );
+      }
 
       return res.status(200).json({
         success: true,
-        message: 'Password reset OTP sent to your email address.',
+        message: `Password reset OTP sent to ${user.email}. Please check your inbox and spam folder.`,
       });
     }
 
@@ -754,10 +773,11 @@ export const resendOTP = async (req: Request, res: Response, next: NextFunction)
 
       if (!targetUser) {
         console.log(`[BACKEND AUTH] Resend Password Reset OTP: User not found for email ${targetEmail}`);
-        return res.status(200).json({
-          success: true,
-          message: 'If an account exists with this email, a reset OTP has been sent.',
-        });
+        throw new AppError(
+          'No account found with this email address. Please check the email or sign up.',
+          404,
+          'USER_NOT_FOUND'
+        );
       }
 
       await OTP.deleteMany({
@@ -776,7 +796,16 @@ export const resendOTP = async (req: Request, res: Response, next: NextFunction)
         expiresAt: new Date(Date.now() + getOtpExpiryMs()),
       });
 
-      await sendPasswordResetOTPEmail(targetUser.email, otp);
+      try {
+        await sendPasswordResetOTPEmail(targetUser.email, otp);
+      } catch (emailErr: any) {
+        console.error('[BACKEND AUTH] Failed to resend password reset OTP email:', emailErr?.message || emailErr);
+        throw new AppError(
+          `Failed to send OTP email (${emailErr?.message || 'SMTP error'}). Please try again.`,
+          502,
+          'EMAIL_SEND_FAILED'
+        );
+      }
 
       return res.status(200).json({
         success: true,

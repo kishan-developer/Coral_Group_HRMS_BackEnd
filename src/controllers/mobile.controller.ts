@@ -2,9 +2,189 @@ import { Request, Response, NextFunction } from 'express';
 import { AppError } from '../middleware/error.middleware';
 import { Device } from '../models/device.model';
 import { User } from '../models/user.model';
-import { Attendance } from '../models/attendance.model';
+import { Attendance, IAttendance, IAttendanceSession } from '../models/attendance.model';
 import { Holiday } from '../models/holiday.model';
+import { WorkLocation, ensureDefaultWorkLocations } from '../models/work-location.model';
 import { isS3Configured, uploadBase64ToS3 } from '../config/s3.config';
+
+const OFFICE_START_HOUR = 9; // 09:00 AM
+const OFFICE_END_HOUR = 20;  // 08:00 PM
+const MAX_DAILY_SESSIONS = 5;
+
+const getOfficeWindowInfo = (now: Date = new Date()) => {
+  const mins = now.getHours() * 60 + now.getMinutes();
+  const startMins = OFFICE_START_HOUR * 60;
+  const endMins = OFFICE_END_HOUR * 60;
+  return {
+    start: '09:00 AM',
+    end: '08:00 PM',
+    startHour: OFFICE_START_HOUR,
+    endHour: OFFICE_END_HOUR,
+    isWithinWindow: mins >= startMins && mins <= endMins,
+  };
+};
+
+const getTodayBounds = (now: Date = new Date()) => {
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+  const end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+  return { start, end };
+};
+
+const formatClockTime = (date: Date): string =>
+  date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+
+const resolveSiteInfo = async (
+  latitude?: number,
+  longitude?: number,
+  address?: string,
+  siteId?: string,
+  siteName?: string
+): Promise<{
+  siteId?: string;
+  siteName: string;
+  address: string;
+  latitude: number;
+  longitude: number;
+}> => {
+  const locations = await ensureDefaultWorkLocations();
+  const lat = Number(latitude) || 0;
+  const lng = Number(longitude) || 0;
+
+  if (siteId) {
+    const byId = locations.find((l) => String(l._id) === String(siteId));
+    if (byId) {
+      return {
+        siteId: String(byId._id),
+        siteName: byId.name,
+        address: address && !address.startsWith('Web GPS') ? address : `${byId.name} — ${byId.address}`,
+        latitude: lat || byId.latitude,
+        longitude: lng || byId.longitude,
+      };
+    }
+  }
+
+  if (siteName && siteName.trim()) {
+    const clean = siteName.trim();
+    const byName = locations.find((l) => l.name.toLowerCase() === clean.toLowerCase());
+    return {
+      siteId: byName ? String(byName._id) : undefined,
+      siteName: byName ? byName.name : clean,
+      address: address?.trim() || (byName ? `${byName.name} — ${byName.address}` : clean),
+      latitude: lat || byName?.latitude || 0,
+      longitude: lng || byName?.longitude || 0,
+    };
+  }
+
+  // Match nearest site by GPS if valid coordinates provided
+  if (lat !== 0 || lng !== 0) {
+    let nearest: { loc: any; dist: number } | null = null;
+    for (const loc of locations) {
+      const dist = calculateDistance(lat, lng, loc.latitude, loc.longitude);
+      if (!nearest || dist < nearest.dist) {
+        nearest = { loc, dist };
+      }
+    }
+    if (nearest && nearest.dist <= Math.max(nearest.loc.radius || 250, 300)) {
+      return {
+        siteId: String(nearest.loc._id),
+        siteName: nearest.loc.name,
+        address: address?.trim() || `${nearest.loc.name} — ${nearest.loc.address}`,
+        latitude: lat,
+        longitude: lng,
+      };
+    }
+  }
+
+  const fallbackLabel =
+    address?.trim() || (lat !== 0 || lng !== 0 ? `GPS (${lat.toFixed(4)}, ${lng.toFixed(4)})` : 'Remote / Field Site');
+  return {
+    siteName: fallbackLabel,
+    address: fallbackLabel,
+    latitude: lat,
+    longitude: lng,
+  };
+};
+
+const backfillLegacySession = (attendance: IAttendance): void => {
+  if ((!attendance.sessions || attendance.sessions.length === 0) && attendance.punchInTime) {
+    const legacySession: IAttendanceSession = {
+      sessionNumber: 1,
+      checkInTime: attendance.punchInTime,
+      checkInTimestamp: attendance.createdAt || new Date(),
+      checkInSiteName: attendance.punchInLocation?.address || 'Primary Site',
+      checkInLocation: attendance.punchInLocation,
+      checkInSelfie: attendance.punchInSelfie,
+      ...(attendance.punchOutTime
+        ? {
+            checkOutTime: attendance.punchOutTime,
+            checkOutTimestamp: attendance.updatedAt || new Date(),
+            checkOutSiteName:
+              attendance.punchOutLocation?.address ||
+              attendance.punchInLocation?.address ||
+              'Primary Site',
+            checkOutLocation: attendance.punchOutLocation,
+            checkOutSelfie: attendance.punchOutSelfie,
+            durationMinutes: Math.round((attendance.totalHours || 0) * 60),
+            isCrossSite:
+              Boolean(
+                attendance.punchInLocation?.address &&
+                  attendance.punchOutLocation?.address &&
+                  attendance.punchInLocation.address !== attendance.punchOutLocation.address
+              ),
+          }
+        : {}),
+    };
+    attendance.sessions = [legacySession];
+  }
+};
+
+const recalculateDailyAttendanceSummary = (attendance: IAttendance): void => {
+  const sessions = attendance.sessions || [];
+  attendance.sessionsCount = sessions.length;
+
+  const siteSet = new Set<string>();
+  let totalMinutes = 0;
+  let crossSiteCount = 0;
+
+  for (const s of sessions) {
+    if (s.checkInSiteName) siteSet.add(s.checkInSiteName);
+    if (s.checkOutSiteName) siteSet.add(s.checkOutSiteName);
+    if (s.durationMinutes && s.durationMinutes > 0) {
+      totalMinutes += s.durationMinutes;
+    }
+    if (s.isCrossSite) {
+      crossSiteCount++;
+    }
+  }
+
+  attendance.sitesVisited = Array.from(siteSet);
+  attendance.crossSiteCount = crossSiteCount;
+
+  if (sessions.length > 0) {
+    const first = sessions[0];
+    const last = sessions[sessions.length - 1];
+    attendance.punchInTime = first.checkInTime;
+    attendance.punchInLocation = first.checkInLocation;
+    if (first.checkInSelfie) attendance.punchInSelfie = first.checkInSelfie;
+
+    // Reflect latest completed check-out or clear while a session is active
+    if (last.checkOutTime) {
+      attendance.punchOutTime = last.checkOutTime;
+      attendance.punchOutLocation = last.checkOutLocation;
+      if (last.checkOutSelfie) attendance.punchOutSelfie = last.checkOutSelfie;
+    } else {
+      attendance.punchOutTime = undefined;
+      const prevClosed = [...sessions].reverse().find((s) => s.checkOutLocation);
+      attendance.punchOutLocation = prevClosed?.checkOutLocation;
+    }
+  }
+
+  const totalHours = Number((totalMinutes / 60).toFixed(2));
+  attendance.totalHours = totalHours;
+  attendance.overtimeHours = totalHours > 9 ? Number((totalHours - 9).toFixed(2)) : 0;
+  attendance.shiftStartTime = '09:00 AM';
+  attendance.shiftEndTime = '08:00 PM';
+};
 
 // Push Notification - Register Device
 export const registerDevice = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
@@ -130,193 +310,412 @@ export const getRegisteredDevices = async (req: Request, res: Response, next: Ne
   }
 };
 
-// GPS Location - Verify Location
+// GPS Location - Verify Location against MongoDB WorkLocations
 export const verifyLocation = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
   try {
     const { latitude, longitude } = req.body;
 
-    if (!latitude || !longitude) {
+    if (latitude == null || longitude == null) {
       throw new AppError('Latitude and longitude are required', 400, 'MISSING_COORDINATES');
     }
 
-    // TODO: Implement actual geofencing logic here
-    // This would check if the location is within allowed office locations
-    
-    // For now, just return success
-    return res.json({
-      success: true,
-      data: {
-        isWithinAllowedArea: true,
-        distance: 0,
-        nearestLocation: 'Office',
-      },
-      message: 'Location verified successfully',
-    });
-  } catch (error) {
-    next(error);
-  }
-};
+    const locations = await ensureDefaultWorkLocations();
+    let nearest: any = null;
+    let minDistance = Infinity;
 
-// GPS Location - Get Allowed Locations
-export const getAllowedLocations = async (_req: Request, res: Response, next: NextFunction): Promise<any> => {
-  try {
-    // TODO: Implement actual allowed locations from database
-    // For now, return sample data
-    const allowedLocations = [
-      {
-        id: '1',
-        name: 'Main Office',
-        latitude: 19.0760,
-        longitude: 72.8777,
-        radius: 100, // meters
-        address: '123 Business Park, Mumbai',
-      },
-      {
-        id: '2',
-        name: 'Branch Office',
-        latitude: 28.6139,
-        longitude: 77.2090,
-        radius: 100,
-        address: '456 Tech Hub, Delhi',
-      },
-    ];
-
-    return res.json({
-      success: true,
-      data: allowedLocations,
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
-// GPS Location - Add Allowed Location
-export const addAllowedLocation = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
-  try {
-    const { name, latitude, longitude, radius, address } = req.body;
-
-    // TODO: Implement actual database storage for allowed locations
-    
-    return res.json({
-      success: true,
-      data: {
-        id: new Date().getTime().toString(),
-        name,
-        latitude,
-        longitude,
-        radius: radius || 100,
-        address,
-      },
-      message: 'Allowed location added successfully',
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
-// GPS Location - Remove Allowed Location
-export const removeAllowedLocation = async (_req: Request, res: Response, next: NextFunction): Promise<any> => {
-  try {
-    // TODO: Implement actual database removal
-    
-    return res.json({
-      success: true,
-      message: 'Allowed location removed successfully',
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
-// GPS Location - Check In with Location
-export const checkInWithLocation = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
-  try {
-    const userId = (req as any).userId;
-    const { latitude, longitude, address, selfie } = req.body;
-
-    console.log('=== CHECK-IN WITH LOCATION ===');
-    console.log('UserId:', userId);
-    console.log('Request body:', { latitude, longitude, address, hasSelfie: !!selfie });
-    console.log('==============================');
-
-    // Verify location first
-    // TODO: Implement actual geofencing verification
-
-    // Use the existing check-in logic
-    const user = await User.findById(userId);
-    if (!user) {
-      console.error('User not found for userId:', userId);
-      throw new AppError('User not found', 404, 'USER_NOT_FOUND');
-    }
-
-    console.log('User found:', user.email, 'Employee ID:', user.employeeId);
-
-    const now = new Date();
-    const checkInTime = now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    // Check for recent check-in from same location (30-minute cooldown)
-    const recentAttendance = await Attendance.findOne({
-      userId,
-      date: today,
-      punchInLocation: { $exists: true },
-    }).sort({ createdAt: -1 });
-
-    if (recentAttendance && recentAttendance.punchInLocation) {
-      const lastLocation = recentAttendance.punchInLocation;
-      const lastCheckInTime = new Date(recentAttendance.createdAt);
-      const timeDiff = now.getTime() - lastCheckInTime.getTime();
-      const minutesDiff = timeDiff / (1000 * 60);
-
-      // Calculate distance between locations (in meters)
-      const distance = calculateDistance(
-        latitude,
-        longitude,
-        lastLocation.latitude,
-        lastLocation.longitude
-      );
-
-      console.log('Last check-in:', lastCheckInTime, 'minutes ago:', minutesDiff.toFixed(2));
-      console.log('Distance from last location:', distance.toFixed(2), 'meters');
-
-      // If same location (within 50 meters) and less than 30 minutes, prevent check-in
-      if (distance < 50 && minutesDiff < 30) {
-        const remainingMinutes = (30 - minutesDiff).toFixed(0);
-        console.error('Too soon to check in from same location');
-        throw new AppError(
-          `Please wait ${remainingMinutes} minutes before checking in again from this location`,
-          400,
-          'TOO_SOON_SAME_LOCATION'
-        );
+    for (const loc of locations) {
+      const dist = calculateDistance(Number(latitude), Number(longitude), loc.latitude, loc.longitude);
+      if (dist < minDistance) {
+        minDistance = dist;
+        nearest = loc;
       }
     }
 
-    // Upload base64 selfie image to AWS S3 if configured
+    const isWithinAllowedArea = nearest ? minDistance <= (nearest.radius || 250) : true;
+
+    return res.json({
+      success: true,
+      data: {
+        isWithinAllowedArea,
+        distance: Number.isFinite(minDistance) ? Math.round(minDistance) : 0,
+        nearestLocation: nearest?.name || 'Remote / Field Site',
+        nearestLocationId: nearest ? String(nearest._id) : null,
+      },
+      message: isWithinAllowedArea
+        ? `Within ${nearest?.name || 'allowed'} geofence`
+        : `Nearest site is ${nearest?.name} (${Math.round(minDistance)}m away)`,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+const serializeWorkLocation = (loc: any) => ({
+  id: String(loc._id),
+  _id: String(loc._id),
+  name: loc.name,
+  code: loc.code,
+  siteType: loc.siteType || 'branch',
+  address: loc.address,
+  city: loc.city || '',
+  state: loc.state || '',
+  pincode: loc.pincode || '',
+  latitude: loc.latitude,
+  longitude: loc.longitude,
+  radius: loc.radius ?? 250,
+  officeStartTime: loc.officeStartTime || '09:00',
+  officeEndTime: loc.officeEndTime || '20:00',
+  slotHint: loc.slotHint || 'any',
+  geofenceStrict: Boolean(loc.geofenceStrict),
+  requireSelfie: loc.requireSelfie !== false,
+  allowCrossSiteCheckout: loc.allowCrossSiteCheckout !== false,
+  managerName: loc.managerName || '',
+  contactPhone: loc.contactPhone || '',
+  notes: loc.notes || '',
+  isActive: loc.isActive !== false,
+  createdAt: loc.createdAt,
+  updatedAt: loc.updatedAt,
+});
+
+// GPS Location - Get Allowed Locations (from MongoDB)
+export const getAllowedLocations = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+  try {
+    const includeInactive =
+      req.query.includeInactive === 'true' || req.query.includeInactive === '1';
+    const locations = await ensureDefaultWorkLocations(includeInactive);
+    const formatted = locations.map(serializeWorkLocation);
+
+    return res.json({
+      success: true,
+      data: formatted,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// GPS Location - Add Allowed Location (persisted in MongoDB)
+export const addAllowedLocation = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+  try {
+    const userId = (req as any).userId;
+    const {
+      name,
+      code,
+      siteType,
+      address,
+      city,
+      state,
+      pincode,
+      latitude,
+      longitude,
+      radius,
+      officeStartTime,
+      officeEndTime,
+      slotHint,
+      geofenceStrict,
+      requireSelfie,
+      allowCrossSiteCheckout,
+      managerName,
+      contactPhone,
+      notes,
+      isActive,
+    } = req.body;
+
+    if (!name || !String(name).trim()) {
+      throw new AppError('Location name is required', 400, 'MISSING_LOCATION_NAME');
+    }
+
+    const existingCount = await WorkLocation.countDocuments();
+    const created = await WorkLocation.create({
+      name: String(name).trim(),
+      code: (code && String(code).trim().toUpperCase()) || `SITE-${existingCount + 1}`,
+      siteType: ['head_office', 'branch', 'client_site', 'warehouse', 'factory', 'field'].includes(siteType)
+        ? siteType
+        : 'branch',
+      address: (address && String(address).trim()) || String(name).trim(),
+      city: city ? String(city).trim() : '',
+      state: state ? String(state).trim() : '',
+      pincode: pincode ? String(pincode).trim() : '',
+      latitude: Number(latitude) || 0,
+      longitude: Number(longitude) || 0,
+      radius: Math.max(25, Number(radius) || 250),
+      officeStartTime: officeStartTime || '09:00',
+      officeEndTime: officeEndTime || '20:00',
+      slotHint: ['any', 'morning', 'afternoon', 'evening'].includes(slotHint) ? slotHint : 'any',
+      geofenceStrict: Boolean(geofenceStrict),
+      requireSelfie: requireSelfie !== undefined ? Boolean(requireSelfie) : true,
+      allowCrossSiteCheckout:
+        allowCrossSiteCheckout !== undefined ? Boolean(allowCrossSiteCheckout) : true,
+      managerName: managerName ? String(managerName).trim() : '',
+      contactPhone: contactPhone ? String(contactPhone).trim() : '',
+      notes: notes ? String(notes).trim() : '',
+      isActive: isActive !== undefined ? Boolean(isActive) : true,
+      createdBy: userId ? String(userId) : undefined,
+    });
+
+    return res.status(201).json({
+      success: true,
+      data: serializeWorkLocation(created),
+      message: `Site "${created.name}" created successfully`,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// GPS Location - Update Allowed Location (Super Admin / HR edit)
+export const updateAllowedLocation = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+  try {
+    const { id } = req.params;
+    const {
+      name,
+      code,
+      siteType,
+      address,
+      city,
+      state,
+      pincode,
+      latitude,
+      longitude,
+      radius,
+      officeStartTime,
+      officeEndTime,
+      slotHint,
+      geofenceStrict,
+      requireSelfie,
+      allowCrossSiteCheckout,
+      managerName,
+      contactPhone,
+      notes,
+      isActive,
+    } = req.body;
+
+    const updates: Record<string, any> = {};
+    if (name !== undefined && String(name).trim()) updates.name = String(name).trim();
+    if (code !== undefined && String(code).trim()) updates.code = String(code).trim().toUpperCase();
+    if (['head_office', 'branch', 'client_site', 'warehouse', 'factory', 'field'].includes(siteType)) {
+      updates.siteType = siteType;
+    }
+    if (address !== undefined) updates.address = String(address).trim();
+    if (city !== undefined) updates.city = String(city).trim();
+    if (state !== undefined) updates.state = String(state).trim();
+    if (pincode !== undefined) updates.pincode = String(pincode).trim();
+    if (latitude !== undefined && latitude !== '') updates.latitude = Number(latitude);
+    if (longitude !== undefined && longitude !== '') updates.longitude = Number(longitude);
+    if (radius !== undefined && radius !== '') updates.radius = Math.max(25, Number(radius));
+    if (officeStartTime !== undefined) updates.officeStartTime = String(officeStartTime);
+    if (officeEndTime !== undefined) updates.officeEndTime = String(officeEndTime);
+    if (['any', 'morning', 'afternoon', 'evening'].includes(slotHint)) updates.slotHint = slotHint;
+    if (geofenceStrict !== undefined) updates.geofenceStrict = Boolean(geofenceStrict);
+    if (requireSelfie !== undefined) updates.requireSelfie = Boolean(requireSelfie);
+    if (allowCrossSiteCheckout !== undefined) {
+      updates.allowCrossSiteCheckout = Boolean(allowCrossSiteCheckout);
+    }
+    if (managerName !== undefined) updates.managerName = String(managerName).trim();
+    if (contactPhone !== undefined) updates.contactPhone = String(contactPhone).trim();
+    if (notes !== undefined) updates.notes = String(notes).trim();
+    if (isActive !== undefined) updates.isActive = Boolean(isActive);
+
+    const updated = await WorkLocation.findByIdAndUpdate(
+      id,
+      { $set: updates },
+      { new: true }
+    );
+
+    if (!updated) {
+      throw new AppError('Work location not found', 404, 'LOCATION_NOT_FOUND');
+    }
+
+    return res.json({
+      success: true,
+      data: serializeWorkLocation(updated),
+      message: `Site "${updated.name}" updated successfully`,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// GPS Location - Remove Allowed Location (hard delete when ?hard=true, otherwise soft deactivate)
+export const removeAllowedLocation = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+  try {
+    const { id } = req.params;
+    const hardDelete = req.query.hard === 'true' || req.query.hard === '1';
+
+    if (hardDelete) {
+      const deleted = await WorkLocation.findByIdAndDelete(id);
+      if (!deleted) {
+        throw new AppError('Work location not found', 404, 'LOCATION_NOT_FOUND');
+      }
+      return res.json({
+        success: true,
+        message: `Site "${deleted.name}" permanently deleted`,
+      });
+    }
+
+    const updated = await WorkLocation.findByIdAndUpdate(
+      id,
+      { $set: { isActive: false } },
+      { new: true }
+    );
+
+    if (!updated) {
+      throw new AppError('Work location not found', 404, 'LOCATION_NOT_FOUND');
+    }
+
+    return res.json({
+      success: true,
+      message: `Site "${updated.name}" deactivated successfully`,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
+// GPS Location - Multi-Site Check In (09:00 AM - 08:00 PM, up to 5 location sessions/day)
+export const checkInWithLocation = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
+  try {
+    const userId = (req as any).userId;
+    const { latitude, longitude, address, selfie, siteId, siteName, switchSite, notes } = req.body;
+
+    const now = new Date();
+    const officeWindow = getOfficeWindowInfo(now);
+    if (!officeWindow.isWithinWindow) {
+      throw new AppError(
+        `Punch-in is only allowed during office hours (${officeWindow.start} – ${officeWindow.end}).`,
+        400,
+        'OUTSIDE_OFFICE_HOURS'
+      );
+    }
+
+    const user = await User.findById(userId);
+    if (!user) {
+      throw new AppError('User not found', 404, 'USER_NOT_FOUND');
+    }
+
+    const { start, end } = getTodayBounds(now);
+    const checkInTime = formatClockTime(now);
+    const resolvedSite = await resolveSiteInfo(latitude, longitude, address, siteId, siteName);
+
     let selfieUrl = selfie;
     if (selfie && typeof selfie === 'string' && selfie.startsWith('data:image/') && isS3Configured()) {
       const uploaded = await uploadBase64ToS3(selfie, `images/attendance/${userId}`, 'checkin-selfie');
       selfieUrl = uploaded.url;
     }
 
-    // Allow multiple check-ins per day - create new attendance record
-    const attendance = await Attendance.create({
-      userId,
-      employeeId: user.employeeId,
-      date: today,
-      punchInTime: checkInTime,
-      punchInLocation: { latitude, longitude, address },
-      punchInSelfie: selfieUrl,
-      status: 'Present',
-      shiftId: user.shiftId,
+    let attendance = await Attendance.findOne({
+      userId: String(userId),
+      date: { $gte: start, $lte: end },
     });
 
-    console.log('Attendance created:', attendance._id);
+    if (!attendance) {
+      const isLateFirst = now.getHours() > 9 || (now.getHours() === 9 && now.getMinutes() > 15);
+      const firstSession: IAttendanceSession = {
+        sessionNumber: 1,
+        checkInTime,
+        checkInTimestamp: now,
+        checkInSiteId: resolvedSite.siteId,
+        checkInSiteName: resolvedSite.siteName,
+        checkInLocation: {
+          latitude: resolvedSite.latitude,
+          longitude: resolvedSite.longitude,
+          address: resolvedSite.address,
+        },
+        checkInSelfie: selfieUrl,
+        notes: notes || undefined,
+      };
+
+      attendance = new Attendance({
+        userId: String(userId),
+        employeeId: user.employeeId || `EMP-${String(userId).slice(-4).toUpperCase()}`,
+        date: start,
+        punchInTime: checkInTime,
+        punchInLocation: firstSession.checkInLocation,
+        punchInSelfie: selfieUrl,
+        sessions: [firstSession],
+        status: isLateFirst ? 'Late' : 'Present',
+        isLate: isLateFirst,
+        shiftId: user.shiftId,
+        shiftStartTime: '09:00 AM',
+        shiftEndTime: '08:00 PM',
+      });
+
+      recalculateDailyAttendanceSummary(attendance);
+      await attendance.save();
+
+      return res.json({
+        success: true,
+        data: attendance,
+        message: `Checked in at ${resolvedSite.siteName} (Session 1 of ${MAX_DAILY_SESSIONS})`,
+      });
+    }
+
+    // Migrate any legacy single-punch record into sessions[]
+    backfillLegacySession(attendance);
+
+    const openSession = attendance.sessions.find((s) => !s.checkOutTime);
+    if (openSession) {
+      if (!switchSite) {
+        throw new AppError(
+          `You are currently checked in at "${openSession.checkInSiteName || 'your site'}". Please Punch Out first or use Switch Site.`,
+          400,
+          'ACTIVE_SESSION_EXISTS'
+        );
+      }
+
+      // Auto-close previous session when switching to a new location
+      const durationMs = Math.max(
+        0,
+        now.getTime() - new Date(openSession.checkInTimestamp).getTime()
+      );
+      openSession.checkOutTime = checkInTime;
+      openSession.checkOutTimestamp = now;
+      openSession.checkOutSiteId = resolvedSite.siteId;
+      openSession.checkOutSiteName = resolvedSite.siteName;
+      openSession.checkOutLocation = {
+        latitude: resolvedSite.latitude,
+        longitude: resolvedSite.longitude,
+        address: resolvedSite.address,
+      };
+      openSession.durationMinutes = Math.round(durationMs / 60000);
+      openSession.isCrossSite =
+        (openSession.checkInSiteName || '').toLowerCase() !== resolvedSite.siteName.toLowerCase();
+    }
+
+    if (attendance.sessions.length >= MAX_DAILY_SESSIONS) {
+      throw new AppError(
+        `Maximum ${MAX_DAILY_SESSIONS} location punch sessions per day reached (${officeWindow.start} – ${officeWindow.end}).`,
+        400,
+        'MAX_SESSIONS_REACHED'
+      );
+    }
+
+    const nextNumber = attendance.sessions.length + 1;
+    const newSession: IAttendanceSession = {
+      sessionNumber: nextNumber,
+      checkInTime,
+      checkInTimestamp: now,
+      checkInSiteId: resolvedSite.siteId,
+      checkInSiteName: resolvedSite.siteName,
+      checkInLocation: {
+        latitude: resolvedSite.latitude,
+        longitude: resolvedSite.longitude,
+        address: resolvedSite.address,
+      },
+      checkInSelfie: selfieUrl,
+      notes: notes || undefined,
+    };
+
+    attendance.sessions.push(newSession);
+    recalculateDailyAttendanceSummary(attendance);
+    await attendance.save();
 
     return res.json({
       success: true,
       data: attendance,
-      message: 'Checked in successfully',
+      message: switchSite
+        ? `Switched site to ${resolvedSite.siteName} (Session ${nextNumber} of ${MAX_DAILY_SESSIONS})`
+        : `Checked in at ${resolvedSite.siteName} (Session ${nextNumber} of ${MAX_DAILY_SESSIONS})`,
     });
   } catch (error) {
     console.error('Check-in error:', error);
@@ -340,70 +739,109 @@ function calculateDistance(lat1: number, lon1: number, lat2: number, lon2: numbe
   return R * c; // Distance in meters
 }
 
-// GPS Location - Check Out with Location
+// GPS Location - Multi-Site Check Out (supports punching out at a DIFFERENT site!)
 export const checkOutWithLocation = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
   try {
     const userId = (req as any).userId;
-    const { latitude, longitude, address, selfie } = req.body;
-
-    console.log('=== CHECK-OUT WITH LOCATION ===');
-    console.log('UserId:', userId);
-    console.log('Request body:', { latitude, longitude, address, hasSelfie: !!selfie });
-    console.log('==============================');
+    const { latitude, longitude, address, selfie, siteId, siteName, notes } = req.body;
 
     const user = await User.findById(userId);
     if (!user) {
       throw new AppError('User not found', 404, 'USER_NOT_FOUND');
     }
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    
-    // Find the most recent check-in without a check-out
+    const now = new Date();
+    const { start, end } = getTodayBounds(now);
+
     const attendance = await Attendance.findOne({
-      userId,
-      date: today,
-      punchInTime: { $exists: true },
-      punchOutTime: { $exists: false },
-    }).sort({ createdAt: -1 });
+      userId: String(userId),
+      date: { $gte: start, $lte: end },
+    });
 
     if (!attendance) {
-      throw new AppError('No active check-in record found. Please check in first.', 404, 'NO_CHECK_IN');
+      throw new AppError('No active check-in record found for today. Please check in first.', 404, 'NO_CHECK_IN');
     }
 
-    console.log('Found attendance record:', attendance._id);
+    backfillLegacySession(attendance);
 
-    const now = new Date();
-    const checkOutTime = now.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
+    const activeSession = [...attendance.sessions].reverse().find((s) => !s.checkOutTime);
+    if (!activeSession) {
+      throw new AppError(
+        'No active location session to punch out from. Please Punch In at a site first.',
+        400,
+        'NO_ACTIVE_SESSION'
+      );
+    }
 
-    const checkInDate = new Date(`2000-01-01 ${attendance.punchInTime}`);
-    const checkOutDate = new Date(`2000-01-01 ${checkOutTime}`);
-    const diffMs = checkOutDate.getTime() - checkInDate.getTime();
-    const totalHours = (diffMs / (1000 * 60 * 60)).toFixed(2);
+    const checkOutTime = formatClockTime(now);
+    const resolvedSite = await resolveSiteInfo(latitude, longitude, address, siteId, siteName);
 
-    // Upload base64 selfie image to AWS S3 if configured
     let selfieUrl = selfie;
     if (selfie && typeof selfie === 'string' && selfie.startsWith('data:image/') && isS3Configured()) {
       const uploaded = await uploadBase64ToS3(selfie, `images/attendance/${userId}`, 'checkout-selfie');
       selfieUrl = uploaded.url;
     }
 
-    attendance.punchOutTime = checkOutTime;
-    attendance.punchOutLocation = { latitude, longitude, address };
-    attendance.punchOutSelfie = selfieUrl;
-    attendance.totalHours = parseFloat(totalHours);
-    attendance.status = 'Present';
+    const durationMs = Math.max(
+      0,
+      now.getTime() - new Date(activeSession.checkInTimestamp).getTime()
+    );
+    const durationMinutes = Math.max(1, Math.round(durationMs / 60000));
 
-    if (parseFloat(totalHours) > 9) {
-      attendance.overtimeHours = parseFloat((parseFloat(totalHours) - 9).toFixed(2));
+    // Detect cross-site movement (punched in at Site A, punched out at Site B)
+    const sameSiteByName =
+      (activeSession.checkInSiteName || '').trim().toLowerCase() ===
+      resolvedSite.siteName.trim().toLowerCase();
+    const sameSiteById =
+      Boolean(activeSession.checkInSiteId && resolvedSite.siteId) &&
+      activeSession.checkInSiteId === resolvedSite.siteId;
+
+    let isCrossSite = !(sameSiteByName || sameSiteById);
+    if (
+      !isCrossSite &&
+      activeSession.checkInLocation?.latitude &&
+      activeSession.checkInLocation?.longitude &&
+      resolvedSite.latitude &&
+      resolvedSite.longitude
+    ) {
+      const dist = calculateDistance(
+        activeSession.checkInLocation.latitude,
+        activeSession.checkInLocation.longitude,
+        resolvedSite.latitude,
+        resolvedSite.longitude
+      );
+      if (dist > 300) {
+        isCrossSite = true;
+      }
     }
 
+    activeSession.checkOutTime = checkOutTime;
+    activeSession.checkOutTimestamp = now;
+    activeSession.checkOutSiteId = resolvedSite.siteId;
+    activeSession.checkOutSiteName = resolvedSite.siteName;
+    activeSession.checkOutLocation = {
+      latitude: resolvedSite.latitude,
+      longitude: resolvedSite.longitude,
+      address: resolvedSite.address,
+    };
+    activeSession.checkOutSelfie = selfieUrl;
+    activeSession.durationMinutes = durationMinutes;
+    activeSession.isCrossSite = isCrossSite;
+    if (notes) {
+      activeSession.notes = activeSession.notes ? `${activeSession.notes} | ${notes}` : notes;
+    }
+
+    recalculateDailyAttendanceSummary(attendance);
     await attendance.save();
+
+    const remaining = Math.max(0, MAX_DAILY_SESSIONS - attendance.sessions.length);
 
     return res.json({
       success: true,
       data: attendance,
-      message: 'Checked out successfully',
+      message: isCrossSite
+        ? `Cross-site Punch Out at ${resolvedSite.siteName} (In: ${activeSession.checkInSiteName}). ${remaining} site punch(es) remaining today.`
+        : `Checked out from ${resolvedSite.siteName}. ${remaining} site punch(es) remaining today.`,
     });
   } catch (error) {
     next(error);
@@ -694,23 +1132,55 @@ export const getMobileStats = async (req: Request, res: Response, next: NextFunc
   }
 };
 
-// Mobile Attendance - Get Today Status
+// Mobile Attendance - Get Today Status (with multi-site sessions + 9AM-8PM office window)
 export const getTodayStatus = async (req: Request, res: Response, next: NextFunction): Promise<any> => {
   try {
     const { userId } = req.params;
+    const now = new Date();
+    const { start, end } = getTodayBounds(now);
+    const officeHours = getOfficeWindowInfo(now);
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const attendance = await Attendance.findOne({ userId, date: today });
+    const attendance = await Attendance.findOne({
+      userId: String(userId),
+      date: { $gte: start, $lte: end },
+    });
+
+    if (attendance) {
+      backfillLegacySession(attendance);
+    }
+
+    const sessions = attendance?.sessions || [];
+    const activeSession = [...sessions].reverse().find((s) => !s.checkOutTime) || null;
+    const completedSessions = sessions.filter((s) => Boolean(s.checkOutTime)).length;
+    const remainingSessions = Math.max(0, MAX_DAILY_SESSIONS - sessions.length);
 
     return res.json({
       success: true,
-      data: attendance || {
-        status: 'Not Checked In',
-        checkInTime: null,
-        checkOutTime: null,
-        totalHours: 0,
-      },
+      data: attendance
+        ? {
+            ...attendance.toObject(),
+            sessions,
+            activeSession,
+            completedSessions,
+            remainingSessions,
+            maxSessions: MAX_DAILY_SESSIONS,
+            officeHours,
+          }
+        : {
+            status: 'Not Checked In',
+            punchInTime: null,
+            punchOutTime: null,
+            totalHours: 0,
+            sessions: [],
+            sessionsCount: 0,
+            crossSiteCount: 0,
+            sitesVisited: [],
+            activeSession: null,
+            completedSessions: 0,
+            remainingSessions: MAX_DAILY_SESSIONS,
+            maxSessions: MAX_DAILY_SESSIONS,
+            officeHours,
+          },
     });
   } catch (error) {
     next(error);
